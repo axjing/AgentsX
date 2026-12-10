@@ -43,6 +43,11 @@ _FORBIDDEN_PATTERNS: list[str] = [
     "mv / /dev/null",
     ">/dev/sda*",
     ">>/dev/sda*",
+    "format-volume*",
+    "remove-item*-recurse*-force*c:\\*",
+    "remove-item*-recurse*-force*/*",
+    "del /f /s /q c:\\*",
+    "rd /s /q c:\\*",
 ]
 
 # Commands that trigger a warning
@@ -71,12 +76,27 @@ _WARNING_PATTERNS: list[str] = [
 
 # Injection patterns
 _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("pipe-to-dangerous", re.compile(r";\s*(rm|chmod|chown|dd|mkfs)")),
-    ("pipe-to-shell", re.compile(r"\|\s*(bash|sh|python|python3|eval|exec)")),
+    ("pipe-to-dangerous", re.compile(r";\s*(rm|chmod|chown|dd|mkfs)\b")),
+    ("pipe-to-shell", re.compile(r"\|\s*(bash|sh|python|python3|eval|exec)\b")),
     ("backtick-exec", re.compile(r"`[^`]*(rm|chmod|dd|mkfs)[^`]*`")),
     ("subshell-exec", re.compile(r"\$\(.*?(rm|chmod|dd|mkfs).*?\)")),
     ("echo-pipe-bash", re.compile(r"\b(echo|printf).*\|.*\b(bash|sh)\b")),
     ("cd-then-destruct", re.compile(r"\b(cd|cd\s+/)\s*;\s*(rm|chmod|dd)\b")),
+    (
+        "pwsh-download-exec",
+        re.compile(
+            r"\b(?:iwr|invoke-webrequest|irm|invoke-restmethod|curl|wget)\b"
+            r".*\|\s*(?:iex|invoke-expression)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "pwsh-encoded-command",
+        re.compile(
+            r"\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:enc|encodedcommand)\b",
+            re.IGNORECASE,
+        ),
+    ),
 ]
 
 
@@ -114,6 +134,7 @@ class CommandGuard:
             CommandCheckResult with threat level and reason.
         """
         normalized = command.strip()
+        normalized_lower = normalized.lower()
 
         # Check injection patterns first (highest priority)
         for name, pattern in _INJECTION_PATTERNS:
@@ -126,7 +147,9 @@ class CommandGuard:
 
         # Check forbidden patterns
         for pattern_str in self._forbidden:
-            if fnmatch(normalized, pattern_str):
+            if fnmatch(normalized, pattern_str) or fnmatch(
+                normalized_lower, pattern_str.lower()
+            ):
                 return CommandCheckResult(
                     level=ThreatLevel.FORBIDDEN,
                     reason=f"Forbidden command pattern: {pattern_str}",
@@ -135,7 +158,9 @@ class CommandGuard:
 
         # Check warning patterns
         for pattern_str in self._warning:
-            if fnmatch(normalized, pattern_str):
+            if fnmatch(normalized, pattern_str) or fnmatch(
+                normalized_lower, pattern_str.lower()
+            ):
                 return CommandCheckResult(
                     level=ThreatLevel.WARNING,
                     reason=f"Warning pattern: {pattern_str}",

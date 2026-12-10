@@ -18,6 +18,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from agentsx.agent.loop import run_agent_loop
+from agentsx.discovery.models import DiscoveredSkill
 from agentsx.protocol.events import (
     AgentEvent,
     ModelResponseEvent,
@@ -29,37 +30,63 @@ from agentsx.protocol.messages import (
 from agentsx.provider import Provider, create_provider
 from agentsx.security.policy import ExecutionPolicy
 from agentsx.tools import ToolRegistry
-from agentsx.tools.builtin.exec.shell import tool_bash
+from agentsx.tools.builtin.exec.shell import (
+    get_workspace_cwd,
+    reset_workspace_cwd,
+    set_workspace_cwd,
+    tool_bash,
+)
+from agentsx.tools.builtin.orchestration.planner import tool_plan
+from agentsx.tools.builtin.orchestration.skills import (
+    bind_skill_context,
+    format_skills_catalog,
+    reset_skill_context,
+    tool_read_skill_resource,
+    tool_use_skill,
+)
 from agentsx.tools.builtin.read.filesystem import (
     tool_file_glob,
     tool_file_grep,
     tool_file_read,
+    tool_list_dir,
+    tool_repo_outline,
 )
 from agentsx.tools.builtin.web.web import tool_web_fetch, tool_web_search
 from agentsx.tools.builtin.write.filesystem import (
+    tool_file_delete,
     tool_file_edit,
     tool_file_write,
 )
 
-# All built-in tools (used to build permissive registries).
+# Built-in tools available for sub-agent registries.
 _ALL_BUILTIN_TOOLS = [
     tool_file_read,
     tool_file_write,
     tool_file_edit,
+    tool_file_delete,
     tool_file_glob,
     tool_file_grep,
+    tool_list_dir,
+    tool_repo_outline,
     tool_bash,
     tool_web_fetch,
     tool_web_search,
+    tool_plan,
+    tool_use_skill,
+    tool_read_skill_resource,
 ]
 
-# Tools allowed for sub-agents by default (read-only subset).
+# Tools allowed for sub-agents by default (read-only + safe inspection subset).
 _SUBAGENT_ALLOWED_TOOLS = {
     "tool_file_read",
     "tool_file_glob",
     "tool_file_grep",
+    "tool_list_dir",
+    "tool_repo_outline",
     "tool_web_fetch",
     "tool_web_search",
+    "tool_use_skill",
+    "tool_read_skill_resource",
 }
 
 # Tools that child agents must never have access to, regardless of role.
@@ -119,6 +146,12 @@ class SubAgentConfig:
     current_depth: int = 0
     """Current recursion depth (used for depth-limit enforcement)."""
 
+    mode: str = "safe"
+    """Security policy preset for sub-agent ('safe' or 'reversible')."""
+
+    skills: list[DiscoveredSkill] | None = None
+    """Optional inherited AgentSkills catalog (None = inherit current context)."""
+
 
 class SubAgentRuntime:
     """Isolated ReAct agent runtime.
@@ -138,30 +171,54 @@ class SubAgentRuntime:
         result = await runtime.run("Read the file README.md")
     """
 
-    def __init__(self, config: SubAgentConfig, spawn_depth: int = 0) -> None:
+    def __init__(
+        self,
+        config: SubAgentConfig,
+        spawn_depth: int = 0,
+        *,
+        provider: Provider | None = None,
+    ) -> None:
         self._id: str = uuid4().hex[:12]
         self._config = config
-        self._provider: Provider = create_provider(model_name=config.model_name)
+        self._provider: Provider = provider or create_provider(
+            model_name=config.model_name
+        )
         self._tools: ToolRegistry = _build_subagent_tools(
             config.allowed_tools,
             blocked=config.blocked_tools,
             role=config.role,
         )
-        allowed_dirs = [Path(config.workdir)] if config.workdir else None
-        self._policy: ExecutionPolicy = ExecutionPolicy.default(
-            allowed_dirs=allowed_dirs
+        self._resolved_workspace: Path | None = (
+            Path(config.workdir).resolve() if config.workdir else get_workspace_cwd()
+        )
+        allowed_dirs = (
+            [self._resolved_workspace] if self._resolved_workspace is not None else None
+        )
+        if config.mode.strip().lower() == "reversible" and allowed_dirs is not None:
+            self._policy: ExecutionPolicy = ExecutionPolicy.reversible(
+                allowed_dirs=allowed_dirs,
+            )
+        else:
+            self._policy = ExecutionPolicy.default(allowed_dirs=allowed_dirs)
+        self._skills: list[DiscoveredSkill] = (
+            list(config.skills) if config.skills is not None else []
         )
         self._messages: list[AgentMessage] = []
         self._spawn_depth = spawn_depth
 
         system_prompt = config.system_prompt
-        if config.workdir:
+        if self._resolved_workspace is not None:
             workdir_note = (
-                f"Working directory confinement: {config.workdir}. "
+                f"Working directory confinement: {self._resolved_workspace}. "
                 "All file operations outside this directory are strictly forbidden."
             )
             system_prompt = (
                 f"{system_prompt}\n\n{workdir_note}" if system_prompt else workdir_note
+            )
+        if self._skills:
+            skills_note = format_skills_catalog(self._skills)
+            system_prompt = (
+                f"{system_prompt}\n\n{skills_note}" if system_prompt else skills_note
             )
 
         if system_prompt:
@@ -226,14 +283,25 @@ class SubAgentRuntime:
 
     async def _loop(self) -> AsyncIterator[AgentEvent]:
         """Run the ReAct loop with this sub-agent's isolated state."""
-        async for event in run_agent_loop(
-            provider=self._provider,
-            messages=self._messages,
-            max_steps=self._config.max_steps,
-            tools=self._tools,
-            policy=self._policy,
-        ):
-            yield event
+        ws_token = set_workspace_cwd(self._resolved_workspace)
+        sk_tokens = bind_skill_context(
+            self._tools,
+            self._resolved_workspace,
+            self._skills,
+        )
+        try:
+            async for event in run_agent_loop(
+                provider=self._provider,
+                messages=self._messages,
+                max_steps=self._config.max_steps,
+                tools=self._tools,
+                policy=self._policy,
+                workspace_root=self._resolved_workspace,
+            ):
+                yield event
+        finally:
+            reset_skill_context(sk_tokens)
+            reset_workspace_cwd(ws_token)
 
     def __repr__(self) -> str:
         return (

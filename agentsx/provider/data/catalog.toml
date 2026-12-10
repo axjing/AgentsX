@@ -18,10 +18,10 @@ supports_vision = true
 model_prefix = "gpt-"
 
 [providers.models]
-"gpt-4o" = { context_window = 128_000 }
-"gpt-4o-mini" = { context_window = 128_000 }
-"o1" = { context_window = 200_000 }
-"o3-mini" = { context_window = 200_000 }
+"gpt-4o" = { context_window = 128_000, input_per_1m = 2.50, cached_per_1m = 1.25, output_per_1m = 10.00 }
+"gpt-4o-mini" = { context_window = 128_000, input_per_1m = 0.15, cached_per_1m = 0.075, output_per_1m = 0.60 }
+"o1" = { context_window = 200_000, input_per_1m = 15.00, cached_per_1m = 7.50, output_per_1m = 60.00 }
+"o3-mini" = { context_window = 200_000, input_per_1m = 1.10, cached_per_1m = 0.55, output_per_1m = 4.40 }
 
 # ── Anthropic ──────────────────────────────────────────────────────────
 [[providers]]
@@ -38,9 +38,9 @@ model_prefix = "claude-"
 extra_headers = { anthropic-version = "2023-06-01" }
 
 [providers.models]
-"claude-sonnet-4-20250514" = { context_window = 200_000 }
-"claude-opus-4-20250414" = { context_window = 200_000 }
-"claude-haiku-4-20251001" = { context_window = 200_000 }
+"claude-sonnet-4-20250514" = { context_window = 200_000, input_per_1m = 3.00, cached_per_1m = 0.30, output_per_1m = 15.00 }
+"claude-opus-4-20250414" = { context_window = 200_000, input_per_1m = 15.00, cached_per_1m = 1.50, output_per_1m = 75.00 }
+"claude-haiku-4-20251001" = { context_window = 200_000, input_per_1m = 1.00, cached_per_1m = 0.10, output_per_1m = 5.00 }
 
 # ── Google Gemini ──────────────────────────────────────────────────────
 [[providers]]
@@ -55,9 +55,9 @@ supports_vision = true
 model_prefix = "gemini-"
 
 [providers.models]
-"gemini-2.0-flash" = { context_window = 1_048_576 }
-"gemini-2.5-flash" = { context_window = 1_048_576 }
-"gemini-2.5-pro" = { context_window = 1_048_576 }
+"gemini-2.0-flash" = { context_window = 1_048_576, input_per_1m = 0.10, cached_per_1m = 0.025, output_per_1m = 0.40 }
+"gemini-2.5-flash" = { context_window = 1_048_576, input_per_1m = 0.15, cached_per_1m = 0.0375, output_per_1m = 0.60 }
+"gemini-2.5-pro" = { context_window = 1_048_576, input_per_1m = 1.25, cached_per_1m = 0.3125, output_per_1m = 10.00 }
 
 # ── DeepSeek ───────────────────────────────────────────────────────────
 [[providers]]
@@ -71,10 +71,10 @@ context_window = 1_000_000
 model_prefix = "deepseek-"
 
 [providers.models]
-"deepseek-chat" = { context_window = 1_000_000 }
-"deepseek-reasoner" = { context_window = 1_000_000 }
-"deepseek-v4-flash" = { context_window = 1_000_000 }
-"deepseek-v4-pro" = { context_window = 1_000_000 }
+"deepseek-chat" = { context_window = 1_000_000, input_per_1m = 0.27, cached_per_1m = 0.07, output_per_1m = 1.10 }
+"deepseek-reasoner" = { context_window = 1_000_000, input_per_1m = 0.55, cached_per_1m = 0.14, output_per_1m = 2.19 }
+"deepseek-v4-flash" = { context_window = 1_000_000, input_per_1m = 0.14, cached_per_1m = 0.035, output_per_1m = 0.56 }
+"deepseek-v4-pro" = { context_window = 1_000_000, input_per_1m = 0.55, cached_per_1m = 0.14, output_per_1m = 2.19 }
 
 # ── Groq ───────────────────────────────────────────────────────────────
 [[providers]]
@@ -163,12 +163,12 @@ supports_vision = true
 model_prefix = "qwen"
 
 [providers.models]
-"qwen-plus" = { context_window = 131_072 }
-"qwen-max" = { context_window = 262_144 }
-"qwen3.6-plus" = { context_window = 1_000_000 }
-"qwen3.6-flash" = { context_window = 1_000_000 }
-"qwen3.6-max-preview" = { context_window = 262_144 }
-"qwen3.5-plus" = { context_window = 1_000_000 }
-"qwen3.5-flash" = { context_window = 1_000_000 }
-"qwen3-coder" = { context_window = 1_048_576 }
-"qwen3-vl-32b-instruct" = { context_window = 262_144 }
+"qwen-plus" = { context_window = 131_072, input_per_1m = 0.40, cached_per_1m = 0.10, output_per_1m = 1.20 }
+"qwen-max" = { context_window = 262_144, input_per_1m = 1.60, cached_per_1m = 0.40, output_per_1m = 6.40 }
+"qwen3.6-plus" = { context_window = 1_000_000, input_per_1m = 0.40, cached_per_1m = 0.10, output_per_1m = 1.20 }
+"qwen3.6-flash" = { context_window = 1_000_000, input_per_1m = 0.07, cached_per_1m = 0.02, output_per_1m = 0.28 }
+"qwen3.6-max-preview" = { context_window = 262_144, input_per_1m = 1.60, cached_per_1m = 0.40, output_per_1m = 6.40 }
+"qwen3.5-plus" = { context_window = 1_000_000, input_per_1m = 0.40, cached_per_1m = 0.10, output_per_1m = 1.20 }
+"qwen3.5-flash" = { context_window = 1_000_000, input_per_1m = 0.07, cached_per_1m = 0.02, output_per_1m = 0.28 }
+"qwen3-coder" = { context_window = 1_048_576, input_per_1m = 0.50, cached_per_1m = 0.12, output_per_1m = 1.50 }
+"qwen3-vl-32b-instruct" = { context_window = 262_144, input_per_1m = 0.60, cached_per_1m = 0.15, output_per_1m = 2.00 }

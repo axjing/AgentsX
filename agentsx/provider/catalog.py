@@ -35,6 +35,9 @@ class ModelEntry:
     """Per-model metadata in the catalog."""
 
     context_window: int = 0
+    input_per_1m: float = 0.0
+    cached_per_1m: float = 0.0
+    output_per_1m: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +100,9 @@ def _entries_from_raw(providers_raw: list[dict[str, Any]]) -> dict[str, Provider
         for m_name, m_data in (p.get("models", {}) or {}).items():
             models[m_name] = ModelEntry(
                 context_window=int(m_data.get("context_window", 0)),
+                input_per_1m=float(m_data.get("input_per_1m", 0.0)),
+                cached_per_1m=float(m_data.get("cached_per_1m", 0.0)),
+                output_per_1m=float(m_data.get("output_per_1m", 0.0)),
             )
 
         extra_headers: dict[str, str] = {}
@@ -216,3 +222,51 @@ def resolve_model(
             return entry, model_name
 
     return None
+
+
+_LOCAL_FREE_PROVIDERS = frozenset({"ollama", "vllm", "sglang"})
+
+
+def estimate_cost_usd(
+    model_name: str,
+    usage: dict[str, int] | None,
+    catalog: dict[str, ProviderEntry] | None = None,
+) -> float | None:
+    """Estimate USD API cost from token *usage* and merged catalog rates.
+
+    Returns ``0.0`` for local inference providers, or ``None`` if no pricing
+    data exists for *model_name*.
+    """
+    if not usage or not model_name.strip():
+        return None
+    resolved = resolve_model(model_name.strip(), catalog=catalog)
+    if resolved is None:
+        return None
+    entry, clean_model = resolved
+    model_meta = entry.models.get(clean_model)
+    if model_meta is None:
+        if entry.name in _LOCAL_FREE_PROVIDERS:
+            return 0.0
+        return None
+    if (
+        model_meta.input_per_1m <= 0.0
+        and model_meta.output_per_1m <= 0.0
+        and model_meta.cached_per_1m <= 0.0
+    ):
+        return 0.0 if entry.name in _LOCAL_FREE_PROVIDERS else None
+
+    prompt_tokens = max(0, int(usage.get("prompt_tokens", 0)))
+    cached_tokens = min(prompt_tokens, max(0, int(usage.get("cached_tokens", 0))))
+    uncached_tokens = max(0, prompt_tokens - cached_tokens)
+    completion_tokens = max(0, int(usage.get("completion_tokens", 0)))
+
+    cached_rate = (
+        model_meta.cached_per_1m
+        if model_meta.cached_per_1m > 0.0
+        else model_meta.input_per_1m
+    )
+    return (
+        uncached_tokens * model_meta.input_per_1m
+        + cached_tokens * cached_rate
+        + completion_tokens * model_meta.output_per_1m
+    ) / 1_000_000.0

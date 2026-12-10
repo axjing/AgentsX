@@ -5,14 +5,17 @@ Inspired by Claude Code CLAUDE.md / Memory crystallization.
 
 from pathlib import Path
 
+from agentsx.agent.crystallizer import append_memory_rule
 from agentsx.tools import TOOLSET_ORCHESTRATION, tool
+from agentsx.tools.builtin.exec.shell import get_workspace_cwd
 
 
 def _get_memory_path(scope: str) -> Path:
     """Resolve the memory markdown file path according to scope."""
     if scope.strip().lower() == "global":
         return Path.home() / ".agentsx" / "memory.md"
-    return Path.cwd() / ".agentsx" / "memory.md"
+    base = get_workspace_cwd() or Path.cwd()
+    return base / ".agentsx" / "memory.md"
 
 
 @tool(
@@ -37,30 +40,18 @@ def tool_remember(fact: str, scope: str = "project") -> str:
     if norm_scope not in ("project", "global"):
         return f"Error: Unknown scope '{scope}'. Use 'project' or 'global'."
 
-    target_path = _get_memory_path(norm_scope)
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return f"Error creating directory for memory: {exc}"
-
-    existing_lines: list[str] = []
-    if target_path.is_file():
-        try:
-            existing_lines = target_path.read_text(encoding="utf-8").splitlines()
-        except OSError as exc:
-            return f"Error reading existing memory file: {exc}"
-
-    fact_line = f"- {clean_fact}"
-    # Avoid duplicate lines
-    if fact_line in existing_lines:
-        return f"Already remembered in {target_path}: '{clean_fact}'"
-
-    try:
-        with target_path.open("a", encoding="utf-8") as f:
-            if existing_lines and not existing_lines[-1].endswith("\n"):
-                f.write("\n")
-            f.write(f"{fact_line}\n")
+        target_path = _get_memory_path(norm_scope)
+        workspace_root = get_workspace_cwd() if norm_scope == "project" else None
+        written, target_path = append_memory_rule(
+            clean_fact,
+            workspace_root=workspace_root,
+            scope=norm_scope,
+            source="tool_remember",
+        )
     except OSError as exc:
         return f"Error writing to memory file: {exc}"
 
+    if not written:
+        return f"Already remembered in {target_path}: '{clean_fact}'"
     return f"Remembered in {target_path}: '{clean_fact}'"

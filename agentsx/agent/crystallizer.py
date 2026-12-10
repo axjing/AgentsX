@@ -5,10 +5,110 @@ trajectories and crystallizes actionable rules into persistent memory
 without requiring manual user intervention.
 """
 
+import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agentsx.protocol import ToolResult
+
+_META_SUFFIX_RE = re.compile(r"\s*\[source=[^\]]+\]\s*$")
+
+
+def _normalize_rule_key(line: str) -> str:
+    """Normalize a bullet rule line for duplicate detection."""
+    stripped = line.strip()
+    if stripped.startswith("- "):
+        stripped = stripped[2:]
+    stripped = _META_SUFFIX_RE.sub("", stripped)
+    return " ".join(stripped.split()).lower()
+
+
+def append_memory_rule(
+    rule_text: str,
+    *,
+    workspace_root: Path | None = None,
+    scope: str = "project",
+    source: str = "rsi",
+) -> tuple[bool, Path]:
+    """Append a normalized, deduplicated rule locally to memory.md.
+
+    Returns:
+        ``(written, target_path)`` where *written* is False if already present.
+    """
+    clean = " ".join(rule_text.strip().splitlines())
+    if not clean:
+        target = (
+            Path.home() / ".agentsx" / "memory.md"
+            if scope.strip().lower() == "global"
+            else (workspace_root or Path.cwd()) / ".agentsx" / "memory.md"
+        )
+        return False, target
+
+    norm_scope = scope.strip().lower()
+    if norm_scope == "global":
+        memory_path = Path.home() / ".agentsx" / "memory.md"
+    else:
+        memory_path = (workspace_root or Path.cwd()) / ".agentsx" / "memory.md"
+
+    memory_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_lines: list[str] = []
+    if memory_path.is_file():
+        existing_lines = memory_path.read_text(encoding="utf-8").splitlines()
+
+    candidate_key = _normalize_rule_key(clean)
+    if any(_normalize_rule_key(line) == candidate_key for line in existing_lines):
+        return False, memory_path
+
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    rule_line = f"- {clean} [source={source}, date={stamp}]"
+    with memory_path.open("a", encoding="utf-8") as f:
+        if existing_lines and existing_lines[-1] != "":
+            f.write("\n")
+        f.write(f"{rule_line}\n")
+    return True, memory_path
+
+
+def prune_memory_file(memory_path: Path, max_entries: int = 80) -> int:
+    """Deduplicate and bound bullet entries in a local memory markdown file.
+
+    Returns:
+        Number of duplicate or excess lines removed.
+    """
+    if not memory_path.is_file():
+        return 0
+    lines = memory_path.read_text(encoding="utf-8").splitlines()
+    if not lines:
+        return 0
+
+    headers: list[str] = []
+    seen: set[str] = set()
+    kept_rules: list[str] = []
+    removed = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("- "):
+            key = _normalize_rule_key(stripped)
+            if not key or key in seen:
+                removed += 1
+                continue
+            seen.add(key)
+            kept_rules.append(stripped)
+        else:
+            headers.append(line)
+
+    if max_entries > 0 and len(kept_rules) > max_entries:
+        overflow = len(kept_rules) - max_entries
+        removed += overflow
+        kept_rules = kept_rules[-max_entries:]
+
+    if removed > 0:
+        rebuilt = [*headers, *kept_rules]
+        memory_path.write_text("\n".join(rebuilt) + "\n", encoding="utf-8")
+    return removed
 
 
 @dataclass(frozen=True)
@@ -155,19 +255,13 @@ class AutonomousCrystallizer:
         return None
 
     def _persist_rule(self, rule: CrystallizedRule) -> None:
-        """Append the synthesized rule to the project memory file."""
-        memory_path = self._workspace_root / ".agentsx" / "memory.md"
+        """Append the synthesized rule to the local project memory file."""
         try:
-            memory_path.parent.mkdir(parents=True, exist_ok=True)
-            existing_lines: list[str] = []
-            if memory_path.is_file():
-                existing_lines = memory_path.read_text(encoding="utf-8").splitlines()
-
-            rule_line = f"- {rule.rule}"
-            if rule_line not in existing_lines:
-                with memory_path.open("a", encoding="utf-8") as f:
-                    if existing_lines and not existing_lines[-1].endswith("\n"):
-                        f.write("\n")
-                    f.write(f"{rule_line}\n")
+            append_memory_rule(
+                rule.rule,
+                workspace_root=self._workspace_root,
+                scope=rule.scope,
+                source="rsi",
+            )
         except OSError:
             pass

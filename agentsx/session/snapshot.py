@@ -88,8 +88,11 @@ class SessionSnapshot:
     def rollback(self) -> list[str]:
         """Restore all captured files to their snapshot state.
 
+        Files that existed at capture time are restored to their original bytes.
+        Files that did not exist at capture time are removed if created since.
+
         Returns:
-            List of file paths that were restored.
+            List of file paths that were restored or removed.
         """
         restored: list[str] = []
         for path_str, original in self._original_contents.items():
@@ -101,6 +104,18 @@ class SessionSnapshot:
                 logger.debug("Rolled back: %s", path_str)
             except OSError as exc:
                 logger.error("Failed to rollback %s: %s", path_str, exc)
+
+        for path_str, state in self._file_states.items():
+            if not state.exists:
+                p = Path(path_str)
+                if p.exists():
+                    try:
+                        p.unlink()
+                        restored.append(path_str)
+                        logger.debug("Removed newly created file: %s", path_str)
+                    except OSError as exc:
+                        logger.error("Failed to remove %s: %s", path_str, exc)
+
         logger.info(
             "Rolled back %d files (session=%s)",
             len(restored),

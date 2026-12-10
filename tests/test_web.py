@@ -1,6 +1,6 @@
-"""Tests for web tools: HTML parsing, web fetch, and web search."""
+"""Tests for web tools: HTML parsing, async web fetch, and async web search."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -10,6 +10,23 @@ from agentsx.tools.builtin.web.web import (
     tool_web_fetch,
     tool_web_search,
 )
+
+
+def _mock_async_client(
+    response: MagicMock | None = None,
+    error: Exception | None = None,
+) -> MagicMock:
+    """Build a mock httpx.AsyncClient context manager."""
+    client = MagicMock()
+    if error is not None:
+        client.get = AsyncMock(side_effect=error)
+    else:
+        client.get = AsyncMock(return_value=response)
+
+    ctx = MagicMock()
+    ctx.__aenter__ = AsyncMock(return_value=client)
+    ctx.__aexit__ = AsyncMock(return_value=None)
+    return ctx
 
 
 class TestHtmlToText:
@@ -43,35 +60,37 @@ class TestHtmlToText:
 
 
 class TestToolWebFetch:
-    """Tests for tool_web_fetch."""
+    """Tests for async tool_web_fetch."""
 
-    def test_fetch_text_success(self) -> None:
+    @pytest.mark.asyncio
+    async def test_fetch_text_success(self) -> None:
         mock_response = MagicMock(spec=httpx.Response)
         mock_response.text = "<html><body><h1>Title</h1><p>Body text</p></body></html>"
         mock_response.raise_for_status = MagicMock()
 
-        with patch("httpx.get", return_value=mock_response) as mock_get:
-            result = tool_web_fetch.fn(url="https://example.com", format="text")
-            mock_get.assert_called_once()
+        ctx = _mock_async_client(response=mock_response)
+        with patch("httpx.AsyncClient", return_value=ctx):
+            result = await tool_web_fetch.fn(url="https://example.com", format="text")
             assert "Title" in result
             assert "Body text" in result
 
-    def test_fetch_html_success(self) -> None:
+    @pytest.mark.asyncio
+    async def test_fetch_html_success(self) -> None:
         raw_html = "<html><body><h1>Direct HTML</h1></body></html>"
         mock_response = MagicMock(spec=httpx.Response)
         mock_response.text = raw_html
         mock_response.raise_for_status = MagicMock()
 
-        with patch("httpx.get", return_value=mock_response):
-            result = tool_web_fetch.fn(url="https://example.com", format="html")
+        ctx = _mock_async_client(response=mock_response)
+        with patch("httpx.AsyncClient", return_value=ctx):
+            result = await tool_web_fetch.fn(url="https://example.com", format="html")
             assert result == raw_html
 
-    def test_fetch_http_error(self) -> None:
-        with patch(
-            "httpx.get",
-            side_effect=httpx.ConnectError("Failed to connect"),
-        ):
-            result = tool_web_fetch.fn(url="https://invalid.domain")
+    @pytest.mark.asyncio
+    async def test_fetch_http_error(self) -> None:
+        ctx = _mock_async_client(error=httpx.ConnectError("Failed to connect"))
+        with patch("httpx.AsyncClient", return_value=ctx):
+            result = await tool_web_fetch.fn(url="https://invalid.domain")
             assert "Error fetching https://invalid.domain:" in result
             assert "Failed to connect" in result
 
@@ -81,15 +100,17 @@ class TestToolWebFetch:
         mock_response.text = "<p>Async Call Content</p>"
         mock_response.raise_for_status = MagicMock()
 
-        with patch("httpx.get", return_value=mock_response):
+        ctx = _mock_async_client(response=mock_response)
+        with patch("httpx.AsyncClient", return_value=ctx):
             res = await tool_web_fetch.call(url="https://example.com")
             assert "Async Call Content" in res.content
 
 
 class TestToolWebSearch:
-    """Tests for tool_web_search."""
+    """Tests for async tool_web_search."""
 
-    def test_search_with_standard_snippets(self) -> None:
+    @pytest.mark.asyncio
+    async def test_search_with_standard_snippets(self) -> None:
         html_page = """
         <div class="results">
             <a class="result__title">
@@ -106,15 +127,16 @@ class TestToolWebSearch:
         mock_response.text = html_page
         mock_response.raise_for_status = MagicMock()
 
-        with patch("httpx.get", return_value=mock_response) as mock_get:
-            result = tool_web_search.fn(query="python test", num_results=2)
-            mock_get.assert_called_once()
+        ctx = _mock_async_client(response=mock_response)
+        with patch("httpx.AsyncClient", return_value=ctx):
+            result = await tool_web_search.fn(query="python test", num_results=2)
             assert "Example Item 1" in result
             assert "https://example.com/item1" in result
             assert "This is snippet 1" in result
             assert "Example Item 2" in result
 
-    def test_search_fallback_links(self) -> None:
+    @pytest.mark.asyncio
+    async def test_search_fallback_links(self) -> None:
         html_page = """
         <div>
             <a href="https://example.com/link1">Long anchor text 1</a>
@@ -125,21 +147,26 @@ class TestToolWebSearch:
         mock_response.text = html_page
         mock_response.raise_for_status = MagicMock()
 
-        with patch("httpx.get", return_value=mock_response):
-            result = tool_web_search.fn(query="fallback search", num_results=2)
+        ctx = _mock_async_client(response=mock_response)
+        with patch("httpx.AsyncClient", return_value=ctx):
+            result = await tool_web_search.fn(query="fallback search", num_results=2)
             assert "Long anchor text 1" in result
             assert "https://example.com/link1" in result
 
-    def test_search_no_results(self) -> None:
+    @pytest.mark.asyncio
+    async def test_search_no_results(self) -> None:
         mock_response = MagicMock(spec=httpx.Response)
         mock_response.text = "<div>Nothing here</div>"
         mock_response.raise_for_status = MagicMock()
 
-        with patch("httpx.get", return_value=mock_response):
-            result = tool_web_search.fn(query="nonexistent term")
+        ctx = _mock_async_client(response=mock_response)
+        with patch("httpx.AsyncClient", return_value=ctx):
+            result = await tool_web_search.fn(query="nonexistent term")
             assert "No results found for 'nonexistent term'" in result
 
-    def test_search_http_error(self) -> None:
-        with patch("httpx.get", side_effect=httpx.TimeoutException("Timeout")):
-            result = tool_web_search.fn(query="timeout search")
+    @pytest.mark.asyncio
+    async def test_search_http_error(self) -> None:
+        ctx = _mock_async_client(error=httpx.TimeoutException("Timeout"))
+        with patch("httpx.AsyncClient", return_value=ctx):
+            result = await tool_web_search.fn(query="timeout search")
             assert "Error searching for 'timeout search': Timeout" in result

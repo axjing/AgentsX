@@ -102,7 +102,24 @@ def _build_content_parts(
                             "source": parse_image_source(cp.image_url, cp.media_type),
                         }
                     )
-        if parts and msg.content:
+            elif cp.type in (ContentType.AUDIO_URL, ContentType.AUDIO_BASE64):
+                if provider == "openai":
+                    raw_audio = cp.audio_url
+                    if raw_audio.startswith("data:") and "," in raw_audio:
+                        raw_audio = raw_audio.split(",", 1)[1]
+                    parts.append(
+                        {
+                            "type": "input_audio",
+                            "input_audio": {
+                                "data": raw_audio,
+                                "format": audio_format_from_url(
+                                    cp.audio_url, cp.media_type
+                                ),
+                            },
+                        }
+                    )
+        has_leading_text = bool(parts and parts[0].get("type") == "text")
+        if parts and msg.content and not has_leading_text:
             parts.insert(0, {"type": "text", "text": msg.content})
         return parts if parts else msg.content
     return msg.content
@@ -170,9 +187,11 @@ def message_to_anthropic(msg: AgentMessage) -> dict[str, Any]:
         result["content"] = content_val
     else:
         if msg.tool_calls:
-            result["content"] = [
-                {"type": "text", "text": msg.content},
-                *[
+            blocks: list[dict[str, Any]] = []
+            if msg.content:
+                blocks.append({"type": "text", "text": msg.content})
+            blocks.extend(
+                [
                     {
                         "type": "tool_use",
                         "id": tc.id,
@@ -180,8 +199,9 @@ def message_to_anthropic(msg: AgentMessage) -> dict[str, Any]:
                         "input": tc.arguments,
                     }
                     for tc in msg.tool_calls
-                ],
-            ]
+                ]
+            )
+            result["content"] = blocks
         else:
             result["content"] = content_val
     return result

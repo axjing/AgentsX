@@ -70,3 +70,4 @@ class DiscoveredSkill:
     version: str = "0.1.0"
     trigger_patterns: list[str] = field(default_factory=list)
     resource_dir: Path | None = None
+    scripts_dir: Path | None = None

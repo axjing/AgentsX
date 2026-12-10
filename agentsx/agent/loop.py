@@ -27,10 +27,14 @@ import logging
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
 from typing import TypeAlias
 
 from agentsx.agent.crystallizer import AutonomousCrystallizer
-from agentsx.agent.verifier import ProactiveQualityGate
+from agentsx.agent.verifier import (
+    ProactiveQualityGate,
+    run_completion_verification,
+)
 from agentsx.agent.watchdog import Watchdog
 from agentsx.config import AgentsXSettings, get_settings
 from agentsx.context.compaction import (
@@ -49,6 +53,7 @@ from agentsx.extensions.api import (
     EVENT_ON_TOOL_CALL,
     EVENT_ON_TOOL_RESULT,
     EVENT_POST_TOOL_CALL,
+    EVENT_PRE_COMPACT,
     EVENT_PRE_TOOL_CALL,
     ExtensionAPI,
     ExtensionEvent,
@@ -88,9 +93,11 @@ from agentsx.protocol.messages import (
     ToolResult,
     ToolResultStatus,
 )
-from agentsx.provider import Provider
+from agentsx.provider import Provider, estimate_cost_usd
+from agentsx.security.path_guard import resolve_workspace_path
 from agentsx.security.policy import ExecutionPolicy
 from agentsx.security.resource_limits import get_limits
+from agentsx.session.snapshot import SessionSnapshot
 from agentsx.tools import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -111,6 +118,7 @@ async def _compact_context(
     compact_max_tokens: int,
     compact_max_messages: int,
     provider: Provider | None = None,
+    extensions: ExtensionAPI | None = None,
 ) -> AsyncIterator[CompactionEvent]:
     """Perform context compaction if thresholds are exceeded.
 
@@ -127,6 +135,16 @@ async def _compact_context(
         max_messages=compact_max_messages,
     ):
         return
+
+    if extensions is not None:
+        pre_compact = await extensions.emit_interceptor(
+            InterceptorEvent(
+                type=EVENT_PRE_COMPACT,
+                data={"message_count": len(messages)},
+            )
+        )
+        if pre_compact.is_suppressed:
+            return
 
     old_count = len(messages)
     compacted: list[AgentMessage] = []
@@ -279,6 +297,58 @@ class _ProviderStreamError(Exception):
         self.original = original
 
 
+@dataclasses.dataclass
+class _PreparedToolCall:
+    """Intermediate state for a tool call after interception and policy gating."""
+
+    tool_call: ToolCall
+    preset_result: ToolResult | None = None
+
+
+async def _execute_prepared_tools(
+    prepared: list[_PreparedToolCall],
+    tools: ToolRegistry,
+    max_output: int,
+) -> list[ToolResult]:
+    """Execute runnable tool calls concurrently and preserve call order."""
+    runnable_indices = [
+        idx for idx, item in enumerate(prepared) if item.preset_result is None
+    ]
+    results: list[ToolResult | None] = [item.preset_result for item in prepared]
+
+    if len(runnable_indices) == 1:
+        idx = runnable_indices[0]
+        results[idx] = await _execute_tool_with_status(
+            prepared[idx].tool_call,
+            tools,
+            max_output,
+        )
+    elif len(runnable_indices) > 1:
+        executed = await asyncio.gather(
+            *(
+                _execute_tool_with_status(
+                    prepared[idx].tool_call,
+                    tools,
+                    max_output,
+                )
+                for idx in runnable_indices
+            )
+        )
+        for idx, res in zip(runnable_indices, executed, strict=True):
+            results[idx] = res
+
+    return [
+        res
+        if res is not None
+        else ToolResult(
+            tool_call_id=item.tool_call.id,
+            status=ToolResultStatus.ERROR,
+            content="Internal error: missing tool result",
+        )
+        for item, res in zip(prepared, results, strict=True)
+    ]
+
+
 async def run_agent_loop(
     provider: Provider,
     messages: list[AgentMessage],
@@ -288,10 +358,17 @@ async def run_agent_loop(
     extensions: ExtensionAPI | None = None,
     timeout: float = 0,
     compact: bool = True,
-    compact_max_tokens: int = 0,
+    compact_max_tokens: int | None = None,
     compact_max_messages: int = 50,
     steer_queue: deque[str] | None = None,
     approval_callback: ApprovalCallback | None = None,
+    workspace_root: Path | None = None,
+    enable_verifier: bool = True,
+    enable_crystallizer: bool = True,
+    snapshot: SessionSnapshot | None = None,
+    auto_verify: bool = False,
+    verify_command: str = "",
+    max_cost_usd: float = 0.0,
 ) -> AsyncIterator[AgentEvent]:
     """Run the ReAct agent loop.
 
@@ -309,8 +386,8 @@ async def run_agent_loop(
         timeout: Wall-clock timeout in seconds for the entire loop.
             0 (default) means no timeout.
         compact: Enable automatic context compaction.
-        compact_max_tokens: Token budget before compaction (0 = use message
-            count only).
+        compact_max_tokens: Token budget before compaction.  ``None`` uses
+            ``AGENTSX_COMPACT_MAX_TOKENS``; ``0`` uses message count only.
         compact_max_messages: Maximum message count before compaction.
         steer_queue: Optional mutable deque for interrupt-and-redirect.
             Items pushed during the loop become user messages in the next
@@ -318,6 +395,9 @@ async def run_agent_loop(
         approval_callback: Optional async callback invoked when a tool call
             evaluates to ``Decision.PROMPT``. If it returns True, the tool is
             executed; otherwise it is blocked.
+        workspace_root: Optional project workspace root for RSI persistence.
+        enable_verifier: Enable proactive syntax check after file mutations.
+        enable_crystallizer: Enable automatic RSI failure-recovery memory rules.
 
     Yields:
         ``AgentEvent`` items — ``ModelRequestEvent``, ``ModelResponseEvent``
@@ -327,6 +407,11 @@ async def run_agent_loop(
     settings = get_settings()
     if max_steps is None:
         max_steps = settings.max_steps
+    resolved_compact_tokens = (
+        settings.compact_max_tokens
+        if compact_max_tokens is None
+        else compact_max_tokens
+    )
 
     if tools is not None:
         provider.tools = tools
@@ -335,7 +420,10 @@ async def run_agent_loop(
     loop_start = time.monotonic()
     watchdog = Watchdog()
     quality_gate = ProactiveQualityGate()
-    crystallizer = AutonomousCrystallizer()
+    crystallizer = AutonomousCrystallizer(workspace_root=workspace_root)
+    mutated_in_loop = False
+    verify_attempted = False
+    cumulative_cost = 0.0
 
     yield AgentStartEvent(model=provider.model.id, step=0)
 
@@ -352,9 +440,10 @@ async def run_agent_loop(
         async for compaction_event in _compact_context(
             messages,
             compact=compact,
-            compact_max_tokens=compact_max_tokens,
+            compact_max_tokens=resolved_compact_tokens,
             compact_max_messages=compact_max_messages,
             provider=provider,
+            extensions=extensions,
         ):
             yield compaction_event
 
@@ -405,9 +494,10 @@ async def run_agent_loop(
                 async for compaction_event in _compact_context(
                     messages,
                     compact=compact,
-                    compact_max_tokens=compact_max_tokens,
+                    compact_max_tokens=resolved_compact_tokens,
                     compact_max_messages=compact_max_messages,
                     provider=provider,
+                    extensions=extensions,
                 ):
                     yield compaction_event
                 # Retry the step once after compaction
@@ -431,12 +521,18 @@ async def run_agent_loop(
 
         # ── Assemble the full response ────────────────────────────────
         full_content = stream_result.content
+        assembled_tool_calls = (
+            [tc.tool_call for tc in stream_result.tool_calls]
+            if stream_result.tool_calls
+            else None
+        )
 
         yield ModelResponseEvent(
             content=full_content,
             delta=False,
             step=step,
             usage=stream_result.usage or None,
+            tool_calls=assembled_tool_calls,
         )
 
         # ── Append assistant message ──────────────────────────────────
@@ -444,16 +540,44 @@ async def run_agent_loop(
             AgentMessage(
                 role=MessageRole.ASSISTANT,
                 content=full_content,
-                tool_calls=(
-                    [tc.tool_call for tc in stream_result.tool_calls]
-                    if stream_result.tool_calls
-                    else None
-                ),
+                tool_calls=assembled_tool_calls,
             ),
         )
 
+        # ── Budget circuit breaker check ──────────────────────────────
+        if stream_result.usage:
+            step_cost = estimate_cost_usd(provider.model.id, stream_result.usage)
+            if step_cost is not None:
+                cumulative_cost += step_cost
+        if max_cost_usd > 0.0 and cumulative_cost >= max_cost_usd:
+            msg = f"Cost budget exceeded: ${cumulative_cost:.4f} >= ${max_cost_usd:.4f}"
+            yield ErrorEvent(
+                error=RuntimeError(msg),
+                context="max_cost_usd circuit breaker",
+            )
+            return
+
         # ── Tool call execution ───────────────────────────────────────
         if not stream_result.tool_calls:
+            if auto_verify and mutated_in_loop and not verify_attempted:
+                verify_attempted = True
+                ok, report = await run_completion_verification(
+                    workspace=workspace_root,
+                    command=verify_command,
+                )
+                if not ok:
+                    messages.append(
+                        AgentMessage(
+                            role=MessageRole.USER,
+                            content=(
+                                "[Auto-Verify Failed] Project checks failed after "
+                                f"your edits:\n{report}\n"
+                                "Fix these failures before finishing."
+                            ),
+                        )
+                    )
+                    yield TurnEndEvent(turn=step, had_tool_calls=False)
+                    continue
             yield TurnEndEvent(turn=step, had_tool_calls=False)
             break  # no tools → loop is done
 
@@ -467,6 +591,7 @@ async def run_agent_loop(
             )
             return
 
+        prepared_calls: list[_PreparedToolCall] = []
         for tc_event in stream_result.tool_calls:
             tc = tc_event.tool_call
 
@@ -491,35 +616,43 @@ async def run_agent_loop(
                     )
                 )
                 if pre_event.is_suppressed:
-                    tool_result = ToolResult(
-                        tool_call_id=tc.id,
-                        status=ToolResultStatus.BLOCKED,
-                        content=f"Suppressed by extension interceptor: '{tc.name}'",
-                    )
-                    yield ToolExecutionEvent(
-                        tool_call=tc,
-                        result=tool_result,
-                    )
-                    messages.append(
-                        AgentMessage(
-                            role=MessageRole.TOOL,
-                            content=tool_result.to_legacy_string(),
-                            tool_call_id=tc.id,
-                        ),
+                    prepared_calls.append(
+                        _PreparedToolCall(
+                            tool_call=tc,
+                            preset_result=ToolResult(
+                                tool_call_id=tc.id,
+                                status=ToolResultStatus.BLOCKED,
+                                content=(
+                                    f"Suppressed by extension interceptor: '{tc.name}'"
+                                ),
+                            ),
+                        )
                     )
                     continue
+                modified_args = pre_event.data.get("arguments")
+                if isinstance(modified_args, dict) and modified_args != tc.arguments:
+                    tc = ToolCall(
+                        id=tc.id,
+                        name=tc.name,
+                        arguments=modified_args,
+                    )
 
             # ── Policy gate ───────────────────────────────────────────
-            tool_start = time.monotonic()
             if policy is not None:
                 decision = policy.evaluate(tc.name, tc.arguments)
                 if decision == Decision.FORBIDDEN:
-                    tool_result = ToolResult(
-                        tool_call_id=tc.id,
-                        status=ToolResultStatus.BLOCKED,
-                        content=f"Blocked by policy: '{tc.name}' is forbidden",
+                    prepared_calls.append(
+                        _PreparedToolCall(
+                            tool_call=tc,
+                            preset_result=ToolResult(
+                                tool_call_id=tc.id,
+                                status=ToolResultStatus.BLOCKED,
+                                content=f"Blocked by policy: '{tc.name}' is forbidden",
+                            ),
+                        )
                     )
-                elif decision == Decision.PROMPT:
+                    continue
+                if decision == Decision.PROMPT:
                     yield PromptEvent(
                         tool_call=tc,
                         policy_decision="requires user confirmation",
@@ -532,46 +665,64 @@ async def run_agent_loop(
                             logger.warning("Approval callback error: %s", exc)
                             approved = False
 
-                    if approved:
-                        tool_result = await _execute_tool_with_status(
-                            tc,
-                            tools,
-                            settings.max_tool_output,
+                    if not approved:
+                        prepared_calls.append(
+                            _PreparedToolCall(
+                                tool_call=tc,
+                                preset_result=ToolResult(
+                                    tool_call_id=tc.id,
+                                    status=ToolResultStatus.BLOCKED,
+                                    content=(
+                                        f"Blocked by policy: '{tc.name}' requires "
+                                        "user confirmation (set policy to ALLOW to "
+                                        "skip)"
+                                    ),
+                                ),
+                            )
                         )
-                    else:
-                        tool_result = ToolResult(
-                            tool_call_id=tc.id,
-                            status=ToolResultStatus.BLOCKED,
-                            content=(
-                                f"Blocked by policy: '{tc.name}' requires "
-                                "user confirmation (set policy to ALLOW to skip)"
-                            ),
-                        )
-                else:  # ALLOW
-                    tool_result = await _execute_tool_with_status(
-                        tc,
-                        tools,
-                        settings.max_tool_output,
-                    )
-            else:
-                tool_result = await _execute_tool_with_status(
-                    tc,
-                    tools,
-                    settings.max_tool_output,
-                )
+                        continue
 
-            tool_elapsed = time.monotonic() - tool_start
+            prepared_calls.append(_PreparedToolCall(tool_call=tc))
+
+        # ── Capture file snapshot before mutations ────────────────────
+        if snapshot is not None:
+            mutate_paths: list[Path] = []
+            for item in prepared_calls:
+                if item.preset_result is not None:
+                    continue
+                if item.tool_call.name in (
+                    "tool_file_write",
+                    "tool_file_edit",
+                    "tool_file_delete",
+                ):
+                    raw_path = item.tool_call.arguments.get("path")
+                    if isinstance(raw_path, str) and raw_path:
+                        mutate_paths.append(resolve_workspace_path(raw_path))
+            if mutate_paths:
+                snapshot.capture(mutate_paths)
+
+        # ── Execute approved tool calls (concurrently when >1) ────────
+        batch_start = time.monotonic()
+        tool_results = await _execute_prepared_tools(
+            prepared_calls,
+            tools,
+            settings.max_tool_output,
+        )
+        batch_elapsed = time.monotonic() - batch_start
+
+        for item, tool_result in zip(prepared_calls, tool_results, strict=True):
+            tc = item.tool_call
             logger.debug(
                 "Tool '%s' executed in %.2fs, error=%s",
                 tc.name,
-                tool_elapsed,
+                batch_elapsed,
                 tool_result.is_error,
             )
 
             result_text = tool_result.to_legacy_string()
 
             # ── Interceptor: post tool call ──────────────────────────
-            if extensions is not None:
+            if extensions is not None and not tool_result.is_blocked:
                 post_event = await extensions.emit_interceptor(
                     InterceptorEvent(
                         type=EVENT_POST_TOOL_CALL,
@@ -586,7 +737,7 @@ async def run_agent_loop(
                     result_text = str(post_event.data["content"])
 
             # ── Extension: tool result ────────────────────────────────
-            if extensions is not None:
+            if extensions is not None and not tool_result.is_blocked:
                 await extensions.emit(
                     ExtensionEvent(
                         type=EVENT_ON_TOOL_RESULT,
@@ -612,7 +763,15 @@ async def run_agent_loop(
             )
 
             # ── Proactive syntax verification check ───────────────────
-            if tool_result.is_success:
+            if tool_result.is_success and tc.name in (
+                "tool_file_write",
+                "tool_file_edit",
+                "tool_file_delete",
+            ):
+                mutated_in_loop = True
+                verify_attempted = False
+
+            if enable_verifier and tool_result.is_success:
                 check = quality_gate.verify_tool_call(tc.name, tc.arguments)
                 if check is not None and not check.is_valid:
                     logger.warning(
@@ -632,25 +791,26 @@ async def run_agent_loop(
                     )
 
             # ── Autonomous RSI failure recovery learning ──────────────
-            learned_rule = crystallizer.record_tool_result(
-                tool_name=tc.name,
-                arguments=tc.arguments,
-                result=tool_result,
-            )
-            if learned_rule is not None:
-                logger.info(
-                    "Autonomous RSI crystallized rule: %s",
-                    learned_rule.rule,
+            if enable_crystallizer:
+                learned_rule = crystallizer.record_tool_result(
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                    result=tool_result,
                 )
-                messages.append(
-                    AgentMessage(
-                        role=MessageRole.USER,
-                        content=(
-                            f"[Autonomous RSI] Learned rule crystallized to memory: "
-                            f"'{learned_rule.rule}'"
-                        ),
+                if learned_rule is not None:
+                    logger.info(
+                        "Autonomous RSI crystallized rule: %s",
+                        learned_rule.rule,
                     )
-                )
+                    messages.append(
+                        AgentMessage(
+                            role=MessageRole.USER,
+                            content=(
+                                "[Autonomous RSI] Learned rule crystallized to "
+                                f"memory: '{learned_rule.rule}'"
+                            ),
+                        )
+                    )
 
             # ── Watchdog loop and failure check ───────────────────────
             warning = watchdog.record_tool_call(

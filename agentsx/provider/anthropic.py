@@ -84,7 +84,6 @@ class AnthropicProvider(Provider):
             model=self.model.id,
             system=system_prompt,
         )
-        kwargs["headers"] = headers
 
         url = f"{api_base.rstrip('/')}/messages"
         async with httpx.AsyncClient(timeout=60.0) as client:
@@ -93,6 +92,7 @@ class AnthropicProvider(Provider):
                     "POST",
                     url,
                     json=kwargs,
+                    headers=headers,
                 ) as response:
                     if response.status_code != 200:
                         body = await response.aread()

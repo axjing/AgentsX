@@ -11,19 +11,55 @@ Note: imports from ``agentsx.agent.subagent`` and ``agentsx.orchestrator``
 are lazy (inside the function body) to avoid a circular import chain.
 """
 
+from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING
 
+from agentsx.config import get_settings
 from agentsx.tools import tool
+from agentsx.tools.builtin.exec.shell import get_workspace_cwd
+from agentsx.tools.builtin.orchestration.skills import get_discovered_skills
 
 if TYPE_CHECKING:
     from agentsx.orchestrator import Orchestrator
 
-# Module-level orchestrator singleton — shared across tool calls.
+# Module-level orchestrator fallback plus ContextVar for multi-session isolation.
 _orchestra: object = None
+_ORCHESTRA_VAR: ContextVar[object | None] = ContextVar(
+    "agentsx_orchestrator",
+    default=None,
+)
+_EXECUTOR_MODEL_VAR: ContextVar[str] = ContextVar(
+    "agentsx_executor_model",
+    default="",
+)
+
+
+def bind_orchestrator(orchestrator: object | None) -> Token[object | None]:
+    """Bind an Orchestrator instance to the current async context."""
+    return _ORCHESTRA_VAR.set(orchestrator)
+
+
+def reset_orchestrator(token: Token[object | None]) -> None:
+    """Restore previous Orchestrator context binding."""
+    _ORCHESTRA_VAR.reset(token)
+
+
+def bind_executor_model(model_name: str) -> Token[str]:
+    """Bind a default executor model for leaf sub-agents in async context."""
+    return _EXECUTOR_MODEL_VAR.set(model_name)
+
+
+def reset_executor_model(token: Token[str]) -> None:
+    """Restore previous executor model ContextVar binding."""
+    _EXECUTOR_MODEL_VAR.reset(token)
 
 
 def _get_orchestra() -> "Orchestrator":
-    """Get or create the global orchestrator singleton."""
+    """Get context-local orchestrator or fall back to module singleton."""
+    bound = _ORCHESTRA_VAR.get()
+    if bound is not None:
+        return bound  # type: ignore[return-value]
+
     from agentsx.orchestrator import Orchestrator as _Orc  # noqa: PLC0415
 
     global _orchestra  # noqa: PLW0603
@@ -76,9 +112,15 @@ async def spawn_agent(
         SubAgentConfig,
         SubAgentRole,
     )
-    from agentsx.config import settings
 
-    resolved_model = model_name or settings.model_name
+    bound_exec = (
+        _EXECUTOR_MODEL_VAR.get()
+        if role.strip().lower() == SubAgentRole.LEAF.value
+        else ""
+    )
+    resolved_model = model_name or bound_exec or get_settings().model_name
+    bound_ws = get_workspace_cwd()
+    resolved_workdir = workdir or (str(bound_ws) if bound_ws is not None else "")
     next_depth = current_depth + 1
 
     # Enforce depth limit
@@ -98,12 +140,13 @@ async def spawn_agent(
     config = SubAgentConfig(
         model_name=resolved_model,
         system_prompt=system_prompt,
-        workdir=workdir,
+        workdir=resolved_workdir,
         max_steps=max_steps,
         timeout=timeout,
         role=resolved_role,
         max_spawn_depth=max_spawn_depth,
         current_depth=next_depth,
+        skills=get_discovered_skills(),
     )
 
     orchestra = _get_orchestra()

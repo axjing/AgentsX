@@ -38,7 +38,7 @@ def _html_to_text(html_content: str) -> str:
 
 
 @tool(description="Fetch content from a URL and return it as text.", toolset="web")
-def tool_web_fetch(url: str, format: str = "text") -> str:  # noqa: A002
+async def tool_web_fetch(url: str, format: str = "text") -> str:  # noqa: A002
     """Fetch a URL and return its content.
 
     Args:
@@ -49,8 +49,7 @@ def tool_web_fetch(url: str, format: str = "text") -> str:  # noqa: A002
         The page content in the requested format.
     """
     try:
-        response = httpx.get(
-            url,
+        async with httpx.AsyncClient(
             timeout=30.0,
             follow_redirects=True,
             headers={
@@ -60,8 +59,9 @@ def tool_web_fetch(url: str, format: str = "text") -> str:  # noqa: A002
                 ),
                 "Accept-Language": "en-US,en;q=0.5",
             },
-        )
-        response.raise_for_status()
+        ) as client:
+            response = await client.get(url)
+            response.raise_for_status()
     except httpx.HTTPError as exc:
         return f"Error fetching {url}: {exc}"
 
@@ -73,7 +73,7 @@ def tool_web_fetch(url: str, format: str = "text") -> str:  # noqa: A002
 
 
 @tool(description="Search the web for information.", toolset="web")
-def tool_web_search(query: str, num_results: int = 5) -> str:
+async def tool_web_search(query: str, num_results: int = 5) -> str:
     """Search the web and return formatted results.
 
     Args:
@@ -88,15 +88,13 @@ def tool_web_search(query: str, num_results: int = 5) -> str:
     url = f"{settings.web_search_url}?q={encoded}"
 
     try:
-        response = httpx.get(
-            url,
+        async with httpx.AsyncClient(
             timeout=15.0,
             follow_redirects=True,
-            headers={
-                "User-Agent": settings.web_user_agent,
-            },
-        )
-        response.raise_for_status()
+            headers={"User-Agent": settings.web_user_agent},
+        ) as client:
+            response = await client.get(url)
+            response.raise_for_status()
     except httpx.HTTPError as exc:
         return f"Error searching for '{query}': {exc}"
 

@@ -1,29 +1,48 @@
-"""CLI entry point — typer interactive chat loop.
+"""CLI entry point — typer interactive chat, scripting run, and management commands.
 
 Usage::
 
     agentsx chat
-    agentsx chat --model claude-sonnet-4-20250514 --no-tools
+    agentsx chat --model claude-sonnet-4-20250514 --workspace .
     agentsx run "Summarize README.md"
+    git diff | agentsx run "Review these changes" --quiet
+    agentsx doctor
+    agentsx schedule list
 """
 
 import asyncio
+import dataclasses
+import json
 import logging
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
 import typer
 from prompt_toolkit import PromptSession
 from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
 from rich.panel import Panel
+from rich.status import Status
+from rich.syntax import Syntax
 from rich.table import Table
 
 import agentsx.bootstrap  # noqa: F401
-from agentsx.agent.harness import AgentHarness
-from agentsx.cli import repl
+from agentsx.agent.distiller import SkillDistiller
+from agentsx.agent.harness import AgentHarness  # noqa: F401
+from agentsx.cli import commands, repl
+from agentsx.cli.wizard import run_init_wizard
 from agentsx.config import get_settings
+from agentsx.discovery import discover_commands
+from agentsx.discovery import discover_skills as discover_md_skills
+from agentsx.eval import EvalRunner, load_eval_suite
+from agentsx.extensions import discover_extensions
 from agentsx.protocol.errors import SessionError
 from agentsx.protocol.events import (
+    AgentEvent,
     ErrorEvent,
     ModelRequestEvent,
     ModelResponseEvent,
@@ -37,12 +56,16 @@ from agentsx.protocol.messages import (
     ToolCall,
 )
 from agentsx.provider import create_provider
-from agentsx.security.policy import ExecutionPolicy
+from agentsx.runtime import AgentMode, AgentRuntime, RuntimeConfig, coerce_agent_mode
+from agentsx.scheduler import ScheduleStore
+from agentsx.scheduler.runner import SchedulerRunner
+from agentsx.security.sandbox import detect_sandbox_backend
+from agentsx.security.saved_rules import SavedRulesStore
 from agentsx.session import create_session_store
 from agentsx.tools import ToolRegistry
-from agentsx.tools.builtin import ALL_TOOLS
-from agentsx.tools.builtin.mcp import load_mcp_configs, register_mcp_servers
-from agentsx.tools.builtin.orchestration.skills import discover_skills
+from agentsx.tools.builtin.exec.shell import resolve_shell
+from agentsx.tools.builtin.mcp import MCPManager, load_mcp_configs
+from agentsx.workspace.worktree import WorktreeSession
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -52,6 +75,64 @@ app = typer.Typer(
     help="AgentsX — Agent Harness CLI",
     no_args_is_help=True,
 )
+sessions_app = typer.Typer(help="Manage persisted conversation sessions.")
+skills_app = typer.Typer(help="Inspect discovered AgentSkills.")
+mcp_app = typer.Typer(help="Inspect and verify configured MCP servers.")
+plugins_app = typer.Typer(help="Inspect discovered extensions and plugins.")
+schedule_app = typer.Typer(help="Manage scheduled recurring and one-shot tasks.")
+
+app.add_typer(sessions_app, name="sessions")
+app.add_typer(skills_app, name="skills")
+app.add_typer(mcp_app, name="mcp")
+app.add_typer(plugins_app, name="plugins")
+app.add_typer(schedule_app, name="schedule")
+
+
+def _serialize_event(event: AgentEvent) -> str:
+    """Serialize an AgentEvent into a single-line JSON string."""
+    payload: dict[str, Any] = {"type": type(event).__name__}
+    for f in dataclasses.fields(event):
+        val = getattr(event, f.name)
+        if hasattr(val, "isoformat"):
+            payload[f.name] = val.isoformat()
+        elif isinstance(val, Exception):
+            payload[f.name] = str(val)
+        elif dataclasses.is_dataclass(val) and not isinstance(val, type):
+            payload[f.name] = dataclasses.asdict(val)
+        elif isinstance(val, list):
+            payload[f.name] = [
+                dataclasses.asdict(x)
+                if dataclasses.is_dataclass(x) and not isinstance(x, type)
+                else str(x)
+                for x in val
+            ]
+        else:
+            payload[f.name] = val
+    return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _read_piped_stdin() -> str:
+    """Read piped stdin text when stdin is non-interactive."""
+    try:
+        if sys.stdin is not None and not sys.stdin.isatty():
+            return sys.stdin.read().strip()
+    except OSError:
+        return ""
+    return ""
+
+
+@app.command()
+def init(
+    workspace: str = typer.Option(
+        "",
+        "--workspace",
+        "-w",
+        help="Target workspace directory (defaults to current directory)",
+    ),
+) -> None:
+    """Interactive setup wizard for .env, default model, and AGENTS.md."""
+    ws = Path(workspace).resolve() if workspace else Path.cwd()
+    run_init_wizard(workspace=ws)
 
 
 @app.command()
@@ -123,6 +204,42 @@ def chat(  # noqa: B008
         "-b",
         help="Session storage backend (jsonl or sqlite)",
     ),
+    mode: str = typer.Option(
+        "reversible",
+        "--mode",
+        help="Security mode: reversible (default), safe, interactive, or auto",
+    ),
+    continue_latest: bool = typer.Option(
+        False,
+        "--continue",
+        "-c",
+        help="Resume the most recent persisted session",
+    ),
+    worktree: bool = typer.Option(
+        False,
+        "--worktree",
+        help="Run chat inside an isolated temporary git worktree",
+    ),
+    auto_verify: bool = typer.Option(
+        False,
+        "--auto-verify",
+        help="Automatically run project verification after code edits",
+    ),
+    lazy_tools: bool = typer.Option(
+        False,
+        "--lazy-tools",
+        help="Start with read-only tools and load other toolsets on demand",
+    ),
+    max_budget: float = typer.Option(
+        0.0,
+        "--max-budget",
+        help="Stop execution once estimated cost exceeds USD budget (0=disabled)",
+    ),
+    sandbox: str = typer.Option(
+        "",
+        "--sandbox",
+        help="OS subprocess sandbox mode: off, auto, or strict",
+    ),
 ) -> None:
     """Start an interactive chat session with an AI agent."""
     asyncio.run(
@@ -139,18 +256,53 @@ def chat(  # noqa: B008
             audio=audio,
             video=video,
             backend=backend,
+            mode=mode,
+            continue_latest=continue_latest,
+            worktree=worktree,
+            auto_verify=auto_verify,
+            lazy_tools=lazy_tools,
+            max_budget=max_budget,
+            sandbox_mode=sandbox,
         ),
     )
 
 
 @app.command()
 def run(
-    prompt: str = typer.Argument(..., help="Single prompt to execute"),
+    prompt: str = typer.Argument("", help="Prompt to execute (or pipe via stdin)"),
     model: str = typer.Option(
         "",
         "--model",
         "-m",
         help="Model identifier",
+    ),
+    system: str = typer.Option(
+        "",
+        "--system",
+        "-s",
+        help="System prompt override",
+    ),
+    workspace: str = typer.Option(
+        "",
+        "--workspace",
+        "-w",
+        help="Restrict file tools to this directory",
+    ),
+    session: str = typer.Option(
+        "",
+        "--session",
+        help="Session ID to resume or persist under",
+    ),
+    backend: str = typer.Option(
+        "jsonl",
+        "--backend",
+        "-b",
+        help="Session storage backend (jsonl or sqlite)",
+    ),
+    mode: str = typer.Option(
+        "safe",
+        "--mode",
+        help="Security mode: safe or auto",
     ),
     no_tools: bool = typer.Option(
         False,
@@ -172,13 +324,57 @@ def run(
         "--timeout",
         help="Wall-clock timeout for agent loop (seconds, 0=disabled)",
     ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit structured JSONL events to stdout",
+    ),
+    quiet: bool = typer.Option(
+        False,
+        "--quiet",
+        "-q",
+        help="Print only the final response text",
+    ),
+    max_budget: float = typer.Option(
+        0.0,
+        "--max-budget",
+        help="Stop execution once estimated cost exceeds USD budget (0=disabled)",
+    ),
+    sandbox: str = typer.Option(
+        "",
+        "--sandbox",
+        help="OS subprocess sandbox mode: off, auto, or strict",
+    ),
 ) -> None:
-    """Execute a single prompt and exit.
+    """Execute a single prompt (with optional piped stdin) and exit."""
+    piped = _read_piped_stdin()
+    if piped and prompt:
+        effective_prompt = f"{prompt}\n\n{piped}"
+    else:
+        effective_prompt = prompt or piped
 
-    Useful for scripting and piping output.
-    """
+    if not effective_prompt.strip():
+        console.print("[red]Error: provide a prompt argument or pipe stdin.[/red]")
+        raise typer.Exit(code=1)
+
     asyncio.run(
-        _async_run(prompt, model, no_tools, max_steps, allow_all, timeout),
+        _async_run(
+            effective_prompt,
+            model,
+            no_tools,
+            max_steps,
+            allow_all,
+            timeout,
+            workspace=workspace,
+            system_prompt=system,
+            session_id=session,
+            backend=backend,
+            mode=mode,
+            json_output=json_output,
+            quiet=quiet,
+            max_budget=max_budget,
+            sandbox_mode=sandbox,
+        ),
     )
 
 
@@ -189,51 +385,110 @@ async def _async_run(
     max_steps: int,
     allow_all: bool = False,
     timeout: float = 0,
+    *,
+    workspace: str = "",
+    system_prompt: str = "",
+    session_id: str = "",
+    backend: str = "jsonl",
+    mode: str = "",
+    json_output: bool = False,
+    quiet: bool = False,
+    max_budget: float = 0.0,
+    sandbox_mode: str = "",
 ) -> None:
     settings = get_settings()
     resolved_model = model_name or settings.model_name
     provider = create_provider(model_name=resolved_model)
-
-    registry: ToolRegistry | None = None
-    if not no_tools:
-        registry = ToolRegistry()
-        registry.register_all(*ALL_TOOLS)
-        mcp_configs = load_mcp_configs()
-        if mcp_configs:
-            await register_mcp_servers(registry, mcp_configs)
-        discover_skills(registry)
-
     steps = max_steps or settings.max_steps
+    loop_timeout = timeout or settings.loop_timeout
+    workspace_path = Path(workspace).resolve() if workspace else None
 
     if allow_all:
-        policy = ExecutionPolicy(default_decision=Decision.ALLOW)
+        resolved_mode = AgentMode.AUTO
+    elif mode:
+        resolved_mode = coerce_agent_mode(mode)
     else:
-        policy = ExecutionPolicy.default()
+        resolved_mode = AgentMode.SAFE
 
-    loop_timeout = timeout or settings.loop_timeout
-    harness = AgentHarness(
-        provider=provider,
-        system_prompt=settings.system_prompt or None,
-        tools=registry,
-        policy=policy,
+    prompt_text = system_prompt or settings.system_prompt
+    runtime_cfg = RuntimeConfig(
+        model_name=resolved_model,
+        system_prompt=prompt_text or None,
+        workspace=workspace_path,
+        mode=resolved_mode,
+        enable_tools=not no_tools,
+        enable_mcp=not no_tools,
+        enable_skills=not no_tools,
+        enable_extensions=True,
         max_steps=steps,
+        session_backend=backend,
+        session_id=session_id,
+        persist_session=bool(session_id),
+        inject_workspace_context=workspace_path is not None,
+        max_cost_usd=max_budget,
+        sandbox_mode=sandbox_mode,
+        provider=provider,
     )
-    result_parts: list[str] = []
-    async for event in harness.prompt(prompt, timeout=loop_timeout):
-        if isinstance(event, ModelResponseEvent) and not event.delta:
-            result_parts.append(event.content)
-        elif isinstance(event, ToolExecutionEvent):
-            tc = event.tool_call
-            args_str = ", ".join(f"{k}={v!r}" for k, v in tc.arguments.items())
-            console.print(
-                f"[dim]Tool: {tc.name}({args_str})[/dim] "
-                f"{'✓' if not event.result.is_error else '✗'}",
-            )
-        elif isinstance(event, ErrorEvent):
-            console.print(f"[red]Error: {event.error}[/red]")
 
-    if result_parts:
-        console.print("\n".join(result_parts))
+    result_parts: list[str] = []
+    async with await AgentRuntime.create(runtime_cfg) as runtime:
+        if runtime.session_store is not None and runtime.session_id:
+            runtime.session_store.append(
+                runtime.session_id,
+                AgentMessage(role=MessageRole.USER, content=prompt),
+            )
+        async for event in runtime.prompt(prompt, timeout=loop_timeout):
+            if (
+                runtime.session_store is not None
+                and runtime.session_id
+                and isinstance(event, ModelResponseEvent)
+                and not event.delta
+                and (event.content or event.tool_calls)
+            ):
+                runtime.session_store.append(
+                    runtime.session_id,
+                    AgentMessage(
+                        role=MessageRole.ASSISTANT,
+                        content=event.content,
+                        tool_calls=event.tool_calls,
+                    ),
+                )
+            elif (
+                runtime.session_store is not None
+                and runtime.session_id
+                and isinstance(event, ToolExecutionEvent)
+            ):
+                runtime.session_store.append(
+                    runtime.session_id,
+                    AgentMessage(
+                        role=MessageRole.TOOL,
+                        content=event.result.content,
+                        tool_call_id=event.result.tool_call_id,
+                        name=event.tool_call.name,
+                    ),
+                )
+
+            if json_output:
+                print(_serialize_event(event), flush=True)  # noqa: T201
+                continue
+            if isinstance(event, ModelResponseEvent) and not event.delta:
+                result_parts.append(event.content)
+            elif isinstance(event, ToolExecutionEvent) and not quiet:
+                tc = event.tool_call
+                args_str = ", ".join(f"{k}={v!r}" for k, v in tc.arguments.items())
+                console.print(
+                    f"[dim]Tool: {tc.name}({args_str})[/dim] "
+                    f"{'✓' if not event.result.is_error else '✗'}",
+                )
+            elif isinstance(event, ErrorEvent):
+                console.print(f"[red]Error: {event.error}[/red]")
+
+    if not json_output and result_parts:
+        text = "\n".join(result_parts)
+        if quiet:
+            print(text)  # noqa: T201
+        else:
+            console.print(text)
 
 
 def _build_user_message(
@@ -242,18 +497,7 @@ def _build_user_message(
     audio_paths: list[str] | None = None,
     video_paths: list[str] | None = None,
 ) -> AgentMessage:
-    """Build a user message, optionally with multimodal content parts.
-
-    Args:
-        user_input: The user text input.
-        image_paths: List of image file paths to include.
-        audio_paths: List of audio file paths to include.
-        video_paths: List of video file paths to include.
-
-    Returns:
-        An AgentMessage with multimodal content if media is provided.
-    """
-
+    """Build a user message, optionally with multimodal content parts."""
     has_media = image_paths or audio_paths or video_paths
     if not has_media:
         return AgentMessage(role=MessageRole.USER, content=user_input)
@@ -287,23 +531,36 @@ async def _async_chat(
     audio: list[str] | None = None,
     video: list[str] | None = None,
     backend: str = "jsonl",
+    *,
+    mode: str = "reversible",
+    continue_latest: bool = False,
+    worktree: bool = False,
+    auto_verify: bool = False,
+    lazy_tools: bool = False,
+    max_budget: float = 0.0,
+    sandbox_mode: str = "",
 ) -> None:
     settings = get_settings()
 
-    # ── Resolve provider ──────────────────────────────────────────────
     resolved_model = model_name or settings.model_name
     provider = create_provider(model_name=resolved_model)
 
-    # ── Session store ────────────────────────────────────────────────
     store = create_session_store(backend=backend)
-    if session_id:
+    target_session_id = session_id
+    if not target_session_id and continue_latest:
+        existing = store.list_sessions()
+        if existing:
+            target_session_id = existing[0].id
+
+    if target_session_id:
         try:
-            sess = store.get(session_id)
-            messages = store.get_messages(session_id)
+            sess = store.get(target_session_id)
+            messages = store.get_messages(target_session_id)
             shown_model = sess.model_name
         except SessionError:
             console.print(
-                f"[yellow]Session '{session_id}' not found, starting fresh.[/yellow]",
+                f"[yellow]Session '{target_session_id}' not found, "
+                "starting fresh.[/yellow]",
             )
             sess = store.create(model_name=resolved_model)
             messages = []
@@ -313,36 +570,22 @@ async def _async_chat(
         messages = []
         shown_model = resolved_model
 
-    # ── Conversation history (shared across turns) ───────────────────
     prompt_text = system_prompt or settings.system_prompt
-
-    # ── Tool registry ────────────────────────────────────────────────
-    registry: ToolRegistry | None = None
-    if not no_tools:
-        registry = ToolRegistry()
-        registry.register_all(*ALL_TOOLS)
-        mcp_configs = load_mcp_configs(
-            Path(workspace).resolve() if workspace else None,
-        )
-        if mcp_configs:
-            await register_mcp_servers(registry, mcp_configs)
-        discover_skills(registry, Path(workspace).resolve() if workspace else None)
-
     steps = max_steps or settings.max_steps
+    workspace_path = Path(workspace).resolve() if workspace else None
 
-    # ── Security policy ──────────────────────────────────────────────
-    if allow_all:
-        policy = ExecutionPolicy(
-            default_decision=Decision.ALLOW,
-            allowed_dirs=[Path(workspace).resolve()] if workspace else None,
+    wt_session: WorktreeSession | None = None
+    if worktree:
+        wt_session = WorktreeSession(workspace_path or Path.cwd())
+        wt_info = wt_session.enter()
+        workspace_path = wt_info.worktree_path
+        console.print(
+            f"[dim]Isolated git worktree: {wt_info.worktree_path} "
+            f"(branch {wt_info.branch_name})[/dim]"
         )
-    elif workspace:
-        policy = ExecutionPolicy.default(allowed_dirs=[Path(workspace).resolve()])
-    else:
-        policy = ExecutionPolicy.default()
 
-    # ── Prompt session ───────────────────────────────────────────────
     session = PromptSession[str](history=InMemoryHistory())
+    runtime_ref: list[AgentRuntime] = []
 
     async def _cli_approval_callback(tc: ToolCall) -> bool:
         args_str = ", ".join(f"{k}={v!r}" for k, v in tc.arguments.items())
@@ -352,136 +595,926 @@ async def _async_chat(
             f"\n[yellow]Security Policy Approval Required:[/yellow] "
             f"{tc.name}({args_str})"
         )
+        diff_preview = repl.render_approval_preview(tc)
+        if diff_preview:
+            console.print(Syntax(diff_preview, "diff", theme="ansi_dark"))
         try:
-            ans = await session.prompt_async("Allow execution? [y/N]: ")
-            return ans.strip().lower() in ("y", "yes")
+            ans = await session.prompt_async(
+                "Allow execution? [y] once / [a] always / [n] deny: "
+            )
+            norm = ans.strip().lower()
+            if norm in ("a", "always"):
+                resource = str(
+                    tc.arguments.get("path")
+                    or tc.arguments.get("cwd")
+                    or tc.arguments.get("root")
+                    or "*"
+                )
+                rules_store: SavedRulesStore | None = None
+                if runtime_ref:
+                    rules_store = runtime_ref[0].policy.saved_rules_store
+                if rules_store is None:
+                    rules_store = SavedRulesStore()
+                rules_store.add(
+                    tc.name,
+                    resource,
+                    Decision.ALLOW,
+                    note="CLI always-allow",
+                )
+                console.print(
+                    f"[dim]Saved always-allow rule for {tc.name} ({resource})[/dim]"
+                )
+                return True
+            return norm in ("y", "yes")
         except (EOFError, KeyboardInterrupt):
             return False
 
-    # ── Agent Harness ────────────────────────────────────────────────
-    harness = AgentHarness(
-        provider=provider,
+    resolved_mode = AgentMode.AUTO if allow_all else coerce_agent_mode(mode)
+    runtime_cfg = RuntimeConfig(
+        model_name=resolved_model,
         system_prompt=prompt_text or None,
-        tools=registry,
-        policy=policy,
+        workspace=workspace_path,
+        mode=resolved_mode,
+        enable_tools=not no_tools,
+        enable_mcp=not no_tools,
+        enable_skills=not no_tools,
+        enable_extensions=True,
+        auto_verify=auto_verify,
+        lazy_tools=lazy_tools,
+        max_cost_usd=max_budget,
+        sandbox_mode=sandbox_mode,
         max_steps=steps,
-        session_store=store,
+        session_backend=backend,
         session_id=sess.id,
+        persist_session=True,
+        inject_workspace_context=workspace_path is not None,
+        provider=provider,
+        session_store=store,
         approval_callback=_cli_approval_callback,
     )
-    if messages:
-        harness.load_messages(messages)
 
-    # ── Welcome ──────────────────────────────────────────────────────
-    info = Table.grid(padding=(0, 1))
-    info.add_column()
-    info.add_row("Model", shown_model)
-    info.add_row("Session", f"{sess.id[:12]}  {sess.title}")
-    if registry:
-        tool_names = ", ".join(t.name for t in registry.list_tools())
-        info.add_row("Tools", tool_names)
-    info.add_row("Policy", "allow_all" if allow_all else "default")
-    console.print(
-        Panel.fit(
-            "[bold]AgentsX Chat[/bold]",
-            border_style="blue",
-        ),
-    )
-    console.print(info)
-    print()  # noqa: T201
+    try:
+        async with await AgentRuntime.create(runtime_cfg) as runtime:
+            runtime_ref.append(runtime)
+            harness = runtime.harness
+            if messages:
+                harness.load_messages(messages)
+            registry = runtime.tools
 
-    # ── Main loop ────────────────────────────────────────────────────
-    image_paths = list(image or [])
-    audio_paths = list(audio or [])
-    video_paths = list(video or [])
-
-    loop_timeout = timeout or settings.loop_timeout
-
-    while True:
-        try:
-            user_input = await session.prompt_async(">>> ")
-        except (EOFError, KeyboardInterrupt):
-            console.print()
-            break
-
-        user_input = user_input.strip()
-        if not user_input:
-            continue
-        if user_input.startswith("/"):
-            new_id, new_model = repl.handle_command(
-                user_input,
-                harness.messages,
-                store,
-                sess.id,
-                shown_model,
-                token_stats=harness.token_stats,
-            )
-            if new_model and new_model != shown_model:
-                try:
-                    harness.provider = create_provider(new_model)
-                    shown_model = new_model
-                    console.print(f"[dim]Provider switched to {shown_model}[/dim]")
-                except Exception as exc:  # noqa: BLE001
-                    console.print(f"[red]Failed to switch provider: {exc}[/red]")
-            if new_id is not None and new_id != sess.id:
-                # Session switch: reload messages
-                sess = store.get(new_id)
-                loaded_messages = store.get_messages(new_id)
-                harness.load_messages(loaded_messages)
-                console.print(
-                    f"[dim]Loaded session {sess.id[:12]}"
-                    f" ({len(loaded_messages)} messages)[/dim]",
+            if isinstance(PromptSession, type) and isinstance(session, PromptSession):
+                plugin_cmds = (
+                    list(runtime.extensions.get_registered_commands())
+                    if runtime.extensions
+                    else []
                 )
-            continue
+                session.completer = repl.ReplCompleter(
+                    workspace=workspace_path,
+                    custom_commands=runtime.commands,
+                    plugin_commands=plugin_cmds,
+                )
 
-        user_msg = _build_user_message(
-            user_input, image_paths, audio_paths, video_paths
-        )
-        store.append(sess.id, user_msg)
-        image_paths = []
-        audio_paths = []
-        video_paths = []
+            info = Table.grid(padding=(0, 1))
+            info.add_column()
+            info.add_row("Model", shown_model)
+            info.add_row("Session", f"{sess.id[:12]}  {sess.title}")
+            if registry:
+                tool_names = ", ".join(t.name for t in registry.list_tools())
+                info.add_row("Tools", tool_names)
+            info.add_row("Policy", resolved_mode.value)
+            console.print(
+                Panel.fit(
+                    "[bold]AgentsX Chat[/bold]",
+                    border_style="blue",
+                ),
+            )
+            console.print(info)
+            print()  # noqa: T201
 
-        # ── Process agent loop ───────────────────────────────────────
-        content_buffer: list[str] = []
-        try:
-            async for event in harness.prompt(user_msg, timeout=loop_timeout):
-                if isinstance(event, ModelRequestEvent):
-                    console.print("[dim]Processing...[/dim]")
+            image_paths = list(image or [])
+            audio_paths = list(audio or [])
+            video_paths = list(video or [])
 
-                elif isinstance(event, ModelResponseEvent):
-                    if event.delta:
-                        content_buffer.append(event.content)
-                        console.print(event.content, end="")
+            loop_timeout = timeout or settings.loop_timeout
+
+            while True:
+                try:
+                    user_input = await session.prompt_async(">>> ")
+                except (EOFError, KeyboardInterrupt):
+                    console.print()
+                    break
+
+                user_input = user_input.strip()
+                if not user_input:
+                    continue
+                if user_input.startswith("/"):
+                    if await repl.try_plugin_command(user_input, runtime.extensions):
+                        continue
+                    if user_input.lower().startswith("/distill"):
+                        d_parts = user_input.split()[1:]
+                        kind = (
+                            "command"
+                            if "--cmd" in d_parts or "--command" in d_parts
+                            else "skill"
+                        )
+                        scope = "global" if "--global" in d_parts else "project"
+                        use_llm = "--llm" in d_parts
+                        verify_suite = ""
+                        skip_next = False
+                        name_args: list[str] = []
+                        for idx, token in enumerate(d_parts):
+                            if skip_next:
+                                skip_next = False
+                                continue
+                            if token == "--verify" and idx + 1 < len(d_parts):
+                                verify_suite = d_parts[idx + 1]
+                                skip_next = True
+                                continue
+                            if token.startswith("--verify="):
+                                verify_suite = token.split("=", 1)[1]
+                                continue
+                            if not token.startswith("--"):
+                                name_args.append(token)
+                        if use_llm:
+                            cand, preview = await commands.cmd_distill_llm_preview(
+                                harness.trajectory,
+                                harness.messages,
+                                provider=harness.provider,
+                                name="-".join(name_args),
+                                kind=kind,
+                                scope=scope,
+                                workspace_root=workspace_path,
+                            )
+                        else:
+                            cand, preview = commands.cmd_distill_preview(
+                                harness.trajectory,
+                                harness.messages,
+                                name="-".join(name_args),
+                                kind=kind,
+                                scope=scope,
+                                workspace_root=workspace_path,
+                            )
+                        console.print(Panel(preview, title="Skill Distillation"))
+                        if cand is not None:
+                            if verify_suite:
+                                s_path = Path(verify_suite)
+                                if s_path.is_file():
+                                    cases = load_eval_suite(s_path)
+                                    ev_runner = EvalRunner(
+                                        default_workspace=workspace_path,
+                                        default_model=shown_model,
+                                    )
+                                    reg_res = await ev_runner.compare_with_candidate(
+                                        cases, cand.content
+                                    )
+                                    console.print(
+                                        "[cyan]Eval Regression Gate:[/cyan] "
+                                        f"approved={reg_res.approved} "
+                                        f"({reg_res.reason})"
+                                    )
+                                else:
+                                    console.print(
+                                        f"[yellow]Eval suite not found: "
+                                        f"{verify_suite}[/yellow]"
+                                    )
+                            try:
+                                confirm = await session.prompt_async(
+                                    "Write to local disk? [y/N]: "
+                                )
+                            except (EOFError, KeyboardInterrupt):
+                                confirm = "n"
+                            if confirm.strip().lower() in ("y", "yes"):
+                                saved_path = SkillDistiller.save_candidate(
+                                    cand,
+                                    confirmed=True,
+                                    workspace_root=workspace_path,
+                                )
+                                console.print(
+                                    f"[green]Saved locally to {saved_path}[/green]"
+                                )
+                            else:
+                                console.print(
+                                    "[dim]Cancelled — nothing written to disk.[/dim]"
+                                )
+                        continue
+                    expanded_prompt = repl.resolve_custom_command(
+                        user_input,
+                        runtime.commands,
+                    )
+                    if expanded_prompt is not None:
+                        user_input = expanded_prompt
                     else:
-                        # Persist the assistant message
-                        if event.content:
+                        new_id, new_model = repl.handle_command(
+                            user_input,
+                            harness.messages,
+                            store,
+                            sess.id,
+                            shown_model,
+                            token_stats=harness.token_stats,
+                            clear_fn=harness.clear_history,
+                            snapshot_pop_fn=harness.pop_last_snapshot,
+                            skills=runtime.skills,
+                            extensions=runtime.extensions,
+                            tools=runtime.tools,
+                            mcp_manager=runtime.mcp_manager,
+                            max_budget=max_budget,
+                            workspace_root=workspace_path,
+                        )
+                        if new_model and new_model != shown_model:
+                            try:
+                                harness.provider = create_provider(new_model)
+                                shown_model = new_model
+                                console.print(
+                                    f"[dim]Provider switched to {shown_model}[/dim]"
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                console.print(
+                                    f"[red]Failed to switch provider: {exc}[/red]"
+                                )
+                        if new_id is not None and new_id != sess.id:
+                            sess = store.get(new_id)
+                            loaded_messages = store.get_messages(new_id)
+                            harness.load_messages(loaded_messages)
+                            console.print(
+                                f"[dim]Loaded session {sess.id[:12]}"
+                                f" ({len(loaded_messages)} messages)[/dim]",
+                            )
+                        continue
+
+                user_msg = _build_user_message(
+                    user_input, image_paths, audio_paths, video_paths
+                )
+                store.append(sess.id, user_msg)
+                image_paths = []
+                audio_paths = []
+                video_paths = []
+
+                content_buffer: list[str] = []
+                status_ctx: Status | None = None
+                try:
+                    async for event in runtime.prompt(user_msg, timeout=loop_timeout):
+                        if isinstance(event, ModelRequestEvent):
+                            if status_ctx is None:
+                                status_ctx = console.status("[dim]Thinking...[/dim]")
+                                status_ctx.start()
+
+                        elif isinstance(event, ModelResponseEvent):
+                            if status_ctx is not None:
+                                status_ctx.stop()
+                                status_ctx = None
+                            if event.delta:
+                                content_buffer.append(event.content)
+                                console.print(event.content, end="")
+                            else:
+                                if event.content or event.tool_calls:
+                                    store.append(
+                                        sess.id,
+                                        AgentMessage(
+                                            role=MessageRole.ASSISTANT,
+                                            content=event.content,
+                                            tool_calls=event.tool_calls,
+                                        ),
+                                    )
+                                console.print()
+
+                        elif isinstance(event, ToolExecutionEvent):
+                            if status_ctx is not None:
+                                status_ctx.stop()
+                                status_ctx = None
+                            repl.display_tool_event(event)
                             store.append(
                                 sess.id,
                                 AgentMessage(
-                                    role=MessageRole.ASSISTANT,
-                                    content=event.content,
+                                    role=MessageRole.TOOL,
+                                    content=event.result.content,
+                                    tool_call_id=event.result.tool_call_id,
+                                    name=event.tool_call.name,
                                 ),
                             )
-                        console.print()
 
-                elif isinstance(event, ToolExecutionEvent):
-                    repl.display_tool_event(event)
-                    # Persist tool execution
-                    store.append(
-                        sess.id,
-                        AgentMessage(
-                            role=MessageRole.TOOL,
-                            content=event.result.content,
-                            tool_call_id=event.result.tool_call_id,
-                            name=event.tool_call.name,
-                        ),
+                        elif isinstance(event, ErrorEvent):
+                            if status_ctx is not None:
+                                status_ctx.stop()
+                                status_ctx = None
+                            console.print(f"[red]Error: {event.error}[/red]")
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    harness.cancel()
+                    console.print("\n[yellow]Turn cancelled by user.[/yellow]")
+                finally:
+                    if status_ctx is not None:
+                        status_ctx.stop()
+
+                console.print()
+    finally:
+        if wt_session is not None and wt_session.info is not None:
+            diff_stat = wt_session.get_diff_stat()
+            if diff_stat:
+                branch = wt_session.info.branch_name
+                console.print(
+                    f"[yellow]Worktree changes kept on branch '{branch}':[/yellow]\n"
+                    f"{diff_stat}"
+                )
+                wt_session.cleanup(keep_branch=True)
+            else:
+                wt_session.cleanup(keep_branch=False)
+
+
+# ── Diagnostics & Management Subcommands ─────────────────────────────────
+
+
+@app.command()
+def doctor(
+    workspace: str = typer.Option(
+        "",
+        "--workspace",
+        "-w",
+        help="Optional project workspace to inspect",
+    ),
+) -> None:
+    """Inspect AgentsX environment, shell, providers, skills, MCP, and plugins."""
+    settings = get_settings()
+    ws_path = Path(workspace).resolve() if workspace else Path.cwd()
+    shell_exe, shell_flags = resolve_shell()
+    sandbox_status = detect_sandbox_backend()
+    skills = discover_md_skills(ws_path)
+    cmds = discover_commands(ws_path)
+    mcp_configs = load_mcp_configs(ws_path)
+    exts = discover_extensions(project_dir=ws_path)
+    saved_count = len(SavedRulesStore().list())
+    sched_count = len(ScheduleStore().list_jobs())
+
+    key_present = any(
+        [
+            settings.api_key,
+            settings.openai_api_key,
+            settings.anthropic_api_key,
+            settings.gemini_api_key,
+            settings.deepseek_api_key,
+            settings.groq_api_key,
+            settings.openrouter_api_key,
+            settings.qwen_api_key,
+        ]
+    )
+
+    table = Table(title="AgentsX Doctor")
+    table.add_column("Component")
+    table.add_column("Status")
+    table.add_row("Python", sys.version.split()[0])
+    table.add_row("Workspace", str(ws_path))
+    table.add_row("Default Model", settings.model_name)
+    table.add_row(
+        "API Key Configured", "yes" if key_present else "no (set AGENTSX_*_API_KEY)"
+    )
+    table.add_row("Shell", f"{shell_exe} {' '.join(shell_flags)}")
+    table.add_row(
+        "OS Sandbox",
+        f"{sandbox_status.backend} ({sandbox_status.detail})",
+    )
+    table.add_row("AgentSkills (SKILL.md)", str(len(skills)))
+    table.add_row("Custom Commands (.md)", str(len(cmds)))
+    table.add_row("MCP Servers Configured", str(len(mcp_configs)))
+    table.add_row("Extensions Discovered", str(len(exts)))
+    table.add_row("Saved Approval Rules", str(saved_count))
+    table.add_row("Scheduled Tasks", str(sched_count))
+    console.print(table)
+
+
+@sessions_app.command("list")
+def sessions_list(
+    backend: str = typer.Option("jsonl", "--backend", "-b"),
+) -> None:
+    """List persisted sessions."""
+    store = create_session_store(backend=backend)
+    text, _ = commands.cmd_sessions(store, "")
+    console.print(text)
+
+
+@sessions_app.command("show")
+def sessions_show(
+    session_id: str = typer.Argument(...),
+    backend: str = typer.Option("jsonl", "--backend", "-b"),
+) -> None:
+    """Show details for a session."""
+    store = create_session_store(backend=backend)
+    text, _ = commands.cmd_session_show(store, "", session_id)
+    console.print(text)
+
+
+@sessions_app.command("search")
+def sessions_search(
+    query: str = typer.Argument(...),
+    backend: str = typer.Option("jsonl", "--backend", "-b"),
+) -> None:
+    """Search across persisted sessions."""
+    store = create_session_store(backend=backend)
+    console.print(commands.cmd_search(store, query))
+
+
+@sessions_app.command("export")
+def sessions_export(
+    session_id: str = typer.Argument(...),
+    output: str = typer.Option("", "--output", "-o"),
+    backend: str = typer.Option("jsonl", "--backend", "-b"),
+) -> None:
+    """Export a session to Markdown or JSON."""
+    store = create_session_store(backend=backend)
+    try:
+        msgs = store.get_messages(session_id)
+    except SessionError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(commands.cmd_export(msgs, session_id, output))
+
+
+@sessions_app.command("delete")
+def sessions_delete(
+    session_id: str = typer.Argument(...),
+    backend: str = typer.Option("jsonl", "--backend", "-b"),
+) -> None:
+    """Delete a session."""
+    store = create_session_store(backend=backend)
+    text, _ = commands.cmd_delete(store, "", session_id)
+    console.print(text)
+
+
+@skills_app.command("list")
+def skills_list(
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """List discovered SKILL.md AgentSkills."""
+    ws = Path(workspace).resolve() if workspace else Path.cwd()
+    skills = discover_md_skills(ws)
+    if not skills:
+        console.print("No AgentSkills discovered.")
+        return
+    for sk in skills:
+        console.print(
+            f"- {sk.name} (v{sk.version}): {sk.description} [{sk.source_path}]"
+        )
+
+
+@skills_app.command("inspect")
+def skills_inspect(
+    name: str = typer.Argument(...),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """Print full details and instructions for a skill."""
+    ws = Path(workspace).resolve() if workspace else Path.cwd()
+    skills = {s.name: s for s in discover_md_skills(ws)}
+    sk = skills.get(name)
+    if sk is None:
+        console.print(f"[red]Skill '{name}' not found.[/red]")
+        raise typer.Exit(code=1)
+    console.print(
+        f"# {sk.name} (v{sk.version})\nSource: {sk.source_path}\n\n{sk.instructions}"
+    )
+
+
+def _resolve_install_root(scope: str, workspace: str) -> Path:
+    """Resolve `.agentsx` directory for project or global scope."""
+    if scope.strip().lower() == "global":
+        return Path.home() / ".agentsx"
+    base = Path(workspace).resolve() if workspace else Path.cwd()
+    return base / ".agentsx"
+
+
+@skills_app.command("install")
+def skills_install(
+    source: str = typer.Argument(..., help="Local folder/file or git repository URL"),
+    name: str = typer.Option("", "--name", "-n", help="Target skill name override"),
+    scope: str = typer.Option("project", "--scope", help="project or global"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """Install a SKILL.md bundle or Python skill from local path or git URL."""
+    dest_base = _resolve_install_root(scope, workspace) / "skills"
+    dest_base.mkdir(parents=True, exist_ok=True)
+
+    is_git = source.startswith(("http://", "https://", "git@")) or source.endswith(
+        ".git"
+    )
+    if is_git:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo_dir = Path(tmp_dir) / "repo"
+            proc = subprocess.run(
+                ["git", "clone", "--depth", "1", source, str(repo_dir)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                console.print(f"[red]Git clone failed: {proc.stderr.strip()}[/red]")
+                raise typer.Exit(code=1)
+            skill_md = repo_dir / "SKILL.md"
+            if skill_md.is_file():
+                src_dir = repo_dir
+            else:
+                candidates = list(repo_dir.glob("*/SKILL.md"))
+                if not candidates:
+                    console.print("[red]No SKILL.md found in repository.[/red]")
+                    raise typer.Exit(code=1)
+                src_dir = candidates[0].parent
+            target_name = name.strip() or (
+                src_dir.name
+                if src_dir != repo_dir
+                else Path(source.rstrip("/")).stem or "installed-skill"
+            )
+            target_dir = dest_base / target_name
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            shutil.copytree(
+                src_dir,
+                target_dir,
+                ignore=shutil.ignore_patterns(".git"),
+            )
+            console.print(f"Installed skill '{target_name}' to {target_dir}")
+            return
+
+    src_path = Path(source).expanduser().resolve()
+    if not src_path.exists():
+        console.print(f"[red]Source path not found: {source}[/red]")
+        raise typer.Exit(code=1)
+
+    if src_path.is_dir():
+        target_name = name.strip() or src_path.name
+        target_dir = dest_base / target_name
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        shutil.copytree(src_path, target_dir)
+        console.print(f"Installed skill '{target_name}' to {target_dir}")
+        return
+
+    if src_path.suffix == ".py":
+        target_file = dest_base / (
+            f"{name.strip()}.py" if name.strip() else src_path.name
+        )
+        shutil.copy2(src_path, target_file)
+        console.print(f"Installed Python skill to {target_file}")
+        return
+
+    target_name = name.strip() or src_path.parent.name or "custom-skill"
+    target_dir = dest_base / target_name
+    target_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_path, target_dir / "SKILL.md")
+    console.print(f"Installed skill '{target_name}' to {target_dir}")
+
+
+@skills_app.command("remove")
+def skills_remove(
+    name: str = typer.Argument(...),
+    scope: str = typer.Option("project", "--scope", help="project or global"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """Remove an installed AgentSkill from project or global skills directory."""
+    dest_base = _resolve_install_root(scope, workspace) / "skills"
+    target_dir = dest_base / name
+    target_py = dest_base / f"{name}.py"
+    if target_dir.is_dir():
+        shutil.rmtree(target_dir)
+        console.print(f"Removed skill directory {target_dir}")
+        return
+    if target_py.is_file():
+        target_py.unlink()
+        console.print(f"Removed Python skill {target_py}")
+        return
+    console.print(f"[red]Skill '{name}' not found in {dest_base}[/red]")
+    raise typer.Exit(code=1)
+
+
+@mcp_app.command("list")
+def mcp_list(
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """List configured MCP servers from global and project mcp.json."""
+    ws = Path(workspace).resolve() if workspace else Path.cwd()
+    configs = load_mcp_configs(ws)
+    if not configs:
+        console.print("No MCP servers configured.")
+        return
+    for name, cfg in configs.items():
+        target = (
+            cfg.url if cfg.url else f"{cfg.command} {' '.join(cfg.args or [])}".strip()
+        )
+        console.print(f"- {name} [{cfg.transport}]: {target}")
+
+
+@mcp_app.command("check")
+def mcp_check(
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """Connect to configured MCP servers, report tools, and disconnect."""
+    ws = Path(workspace).resolve() if workspace else Path.cwd()
+    configs = load_mcp_configs(ws)
+    if not configs:
+        console.print("No MCP servers configured.")
+        return
+
+    async def _run_check() -> None:
+        mgr = MCPManager()
+        reg = ToolRegistry()
+        try:
+            await mgr.connect_all(reg, configs)
+            for st in mgr.get_statuses():
+                if st.connected:
+                    console.print(
+                        f"[green]✓[/green] {st.name} [{st.transport}]: "
+                        f"{len(st.tool_names)} tool(s)"
                     )
+                else:
+                    console.print(
+                        f"[red]✗[/red] {st.name} [{st.transport}]: {st.error}"
+                    )
+        finally:
+            await mgr.disconnect_all()
 
-                elif isinstance(event, ErrorEvent):
-                    console.print(f"[red]Error: {event.error}[/red]")
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            harness.cancel()
-            console.print("\n[yellow]Turn cancelled by user.[/yellow]")
+    asyncio.run(_run_check())
 
-        console.print()
+
+@mcp_app.command("add")
+def mcp_add(
+    name: str = typer.Argument(..., help="Server identifier"),
+    target: str = typer.Argument(
+        ..., help="Executable command (stdio) or HTTP/SSE URL"
+    ),
+    args: list[str] | None = typer.Option(  # noqa: B008
+        None,
+        "--arg",
+        "-a",
+        help="Command argument (repeatable, stdio transport)",
+    ),
+    transport: str = typer.Option(
+        "stdio", "--transport", "-t", help="stdio, http, or sse"
+    ),
+    env: list[str] | None = typer.Option(  # noqa: B008
+        None,
+        "--env",
+        "-e",
+        help="Environment variable KEY=VALUE (repeatable)",
+    ),
+    scope: str = typer.Option("project", "--scope", help="project or global"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """Register an MCP server into `.agentsx/mcp.json`."""
+    mcp_path = _resolve_install_root(scope, workspace) / "mcp.json"
+    mcp_path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {"mcpServers": {}}
+    if mcp_path.is_file():
+        try:
+            loaded = json.loads(mcp_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except json.JSONDecodeError:
+            data = {"mcpServers": {}}
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+
+    norm_transport = transport.strip().lower()
+    if norm_transport in ("http", "sse") or target.startswith(("http://", "https://")):
+        entry: dict[str, Any] = {
+            "url": target,
+            "transport": "sse" if norm_transport == "sse" else "http",
+        }
+    else:
+        entry = {"command": target, "args": list(args or [])}
+        if env:
+            env_map: dict[str, str] = {}
+            for pair in env:
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    env_map[k] = v
+            if env_map:
+                entry["env"] = env_map
+
+    servers[name] = entry
+    mcp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    console.print(f"Added MCP server '{name}' to {mcp_path}")
+
+
+@mcp_app.command("remove")
+def mcp_remove(
+    name: str = typer.Argument(...),
+    scope: str = typer.Option("project", "--scope", help="project or global"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """Remove a configured MCP server from `.agentsx/mcp.json`."""
+    mcp_path = _resolve_install_root(scope, workspace) / "mcp.json"
+    if not mcp_path.is_file():
+        console.print(f"[red]No mcp.json found at {mcp_path}[/red]")
+        raise typer.Exit(code=1)
+    try:
+        data = json.loads(mcp_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        console.print(f"[red]Invalid mcp.json: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    servers = data.get("mcpServers", {})
+    if not isinstance(servers, dict) or name not in servers:
+        console.print(f"[red]MCP server '{name}' not found in {mcp_path}[/red]")
+        raise typer.Exit(code=1)
+    del servers[name]
+    mcp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    console.print(f"Removed MCP server '{name}' from {mcp_path}")
+
+
+@plugins_app.command("list")
+def plugins_list(
+    workspace: str = typer.Option("", "--workspace", "-w"),
+) -> None:
+    """List discovered extensions and plugins."""
+    ws = Path(workspace).resolve() if workspace else Path.cwd()
+    exts = discover_extensions(project_dir=ws)
+    if not exts:
+        console.print("No plugins/extensions discovered.")
+        return
+    for name in exts:
+        console.print(f"- {name}")
+
+
+@schedule_app.command("list")
+def schedule_list() -> None:
+    """List scheduled recurring and one-shot tasks."""
+    console.print(commands.cmd_schedule_list())
+
+
+@schedule_app.command("add")
+def schedule_add(
+    name: str = typer.Option(..., "--name", "-n"),
+    prompt: str = typer.Option(..., "--prompt", "-p"),
+    cron: str = typer.Option("", "--cron", "-c"),
+    delay: int = typer.Option(0, "--delay", "-d"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+    model: str = typer.Option("", "--model", "-m"),
+    mode: str = typer.Option("safe", "--mode"),
+    notify_url: list[str] | None = typer.Option(  # noqa: B008
+        None,
+        "--notify-url",
+        help="Webhook or file:// notification URL (repeatable)",
+    ),
+    notify_os: bool = typer.Option(
+        False,
+        "--notify-os",
+        help="Send a desktop OS notification on completion",
+    ),
+) -> None:
+    """Add a recurring cron or one-shot delayed scheduled task."""
+    store = ScheduleStore()
+    ws = str(Path(workspace).resolve()) if workspace else ""
+    try:
+        job = store.add(
+            name=name,
+            prompt=prompt,
+            cron=cron,
+            delay_seconds=delay,
+            workspace=ws,
+            model_name=model,
+            mode=mode,
+            notify_urls=list(notify_url or []),
+            notify_os=notify_os,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"Created job {job.id} ({job.name}), next_run_at={job.next_run_at}")
+
+
+@schedule_app.command("enable")
+def schedule_enable(job_id: str = typer.Argument(...)) -> None:
+    """Enable a paused scheduled task."""
+    job = ScheduleStore().set_enabled(job_id, True)
+    if job is None:
+        console.print(f"[red]Job '{job_id}' not found.[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"Enabled {job.id} ({job.name}), next_run_at={job.next_run_at}")
+
+
+@schedule_app.command("disable")
+def schedule_disable(job_id: str = typer.Argument(...)) -> None:
+    """Pause a scheduled task."""
+    job = ScheduleStore().set_enabled(job_id, False)
+    if job is None:
+        console.print(f"[red]Job '{job_id}' not found.[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"Disabled {job.id} ({job.name})")
+
+
+@schedule_app.command("remove")
+def schedule_remove(job_id: str = typer.Argument(...)) -> None:
+    """Remove a scheduled task."""
+    if not ScheduleStore().remove(job_id):
+        console.print(f"[red]Job '{job_id}' not found.[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"Removed job {job_id}")
+
+
+@schedule_app.command("run")
+def schedule_run(job_id: str = typer.Argument(...)) -> None:
+    """Trigger a scheduled task immediately."""
+    runner = SchedulerRunner()
+    ok, output = asyncio.run(runner.run_job(job_id))
+    if not ok:
+        console.print(f"[red]Job failed: {output}[/red]")
+        raise typer.Exit(code=1)
+    console.print(output)
+
+
+@schedule_app.command("daemon")
+def schedule_daemon(
+    interval: float = typer.Option(15.0, "--interval", "-i"),
+) -> None:
+    """Run the cross-platform foreground scheduler daemon."""
+    runner = SchedulerRunner()
+    console.print(f"Starting AgentsX scheduler daemon (interval={interval}s)...")
+    try:
+        asyncio.run(runner.run_daemon(poll_interval=interval))
+    except KeyboardInterrupt:
+        console.print("\nScheduler daemon stopped.")
+
+
+@app.command("eval")
+def eval_suite_cmd(
+    suite_file: Path = typer.Argument(  # noqa: B008
+        ...,
+        help="Path to JSON/JSONL eval suite file",
+    ),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+    model: str = typer.Option("", "--model", "-m"),
+    models: str = typer.Option(
+        "",
+        "--models",
+        help="Comma-separated list of models for side-by-side matrix evaluation",
+    ),
+    fail_on_error: bool = typer.Option(
+        False,
+        "--fail-on-error",
+        help="Exit non-zero if any eval case fails",
+    ),
+) -> None:
+    """Run an offline/regression agent evaluation suite and print metrics."""
+    if not suite_file.is_file():
+        console.print(f"[red]Eval suite file not found: {suite_file}[/red]")
+        raise typer.Exit(code=1)
+
+    cases = load_eval_suite(suite_file)
+    if not cases:
+        console.print("[yellow]No evaluation cases found in suite.[/yellow]")
+        return
+
+    ws = Path(workspace).resolve() if workspace else None
+    eval_runner = EvalRunner(default_workspace=ws, default_model=model)
+
+    model_list = [m.strip() for m in models.split(",") if m.strip()]
+    if model_list:
+        matrix = asyncio.run(eval_runner.run_matrix(cases, model_list))
+        m_table = Table(title="AgentsX Multi-Model Evaluation Matrix")
+        m_table.add_column("Model", style="cyan")
+        m_table.add_column("Pass Rate", justify="right")
+        m_table.add_column("Avg Latency", justify="right")
+        m_table.add_column("Tokens", justify="right")
+        m_table.add_column("Cost ($)", justify="right")
+        m_table.add_column("Best")
+        any_failed = False
+        for row in matrix.rows:
+            if row.report.passed_cases < row.report.total_cases:
+                any_failed = True
+            best_mark = (
+                "[green]★[/green]" if row.model_name == matrix.best_model else ""
+            )
+            m_table.add_row(
+                row.model_name,
+                f"{row.report.passed_cases}/{row.report.total_cases} "
+                f"({row.report.pass_rate * 100:.1f}%)",
+                f"{row.avg_latency_seconds:.2f}s",
+                str(row.report.total_tokens),
+                f"${row.report.total_cost_usd:.4f}",
+                best_mark,
+            )
+        console.print(m_table)
+        if matrix.best_model:
+            console.print(f"Recommended best model: [green]{matrix.best_model}[/green]")
+        if fail_on_error and any_failed:
+            raise typer.Exit(code=1)
+        return
+
+    report = asyncio.run(eval_runner.run_suite(cases))
+
+    table = Table(title="AgentsX Evaluation Report")
+    table.add_column("Case", style="cyan")
+    table.add_column("Result")
+    table.add_column("Latency", justify="right")
+    table.add_column("Tokens", justify="right")
+    table.add_column("Details")
+    for res in report.results:
+        status = "[green]PASS[/green]" if res.passed else "[red]FAIL[/red]"
+        tokens = str(res.prompt_tokens + res.completion_tokens)
+        detail = res.failure_reason or "ok"
+        table.add_row(
+            res.case_id, status, f"{res.latency_seconds:.2f}s", tokens, detail
+        )
+    console.print(table)
+    console.print(
+        f"Summary: {report.passed_cases}/{report.total_cases} passed "
+        f"({report.pass_rate * 100:.1f}%), "
+        f"latency={report.total_latency_seconds:.2f}s, "
+        f"tokens={report.total_tokens}, cost=${report.total_cost_usd:.4f}"
+    )
+    if fail_on_error and report.passed_cases < report.total_cases:
+        raise typer.Exit(code=1)

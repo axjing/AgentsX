@@ -10,9 +10,42 @@ Windows-specific protections:
       inode is outside the workspace, the hardlink is a workspace escape.
 """
 
+import contextvars
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+_WORKSPACE_CWD: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
+    "agentsx_workspace_cwd",
+    default=None,
+)
+
+
+def set_workspace_cwd(workspace: Path | None) -> contextvars.Token[Path | None]:
+    """Bind the default working directory for tools in the current context."""
+    resolved = workspace.resolve() if workspace is not None else None
+    return _WORKSPACE_CWD.set(resolved)
+
+
+def reset_workspace_cwd(token: contextvars.Token[Path | None]) -> None:
+    """Restore a previously set workspace cwd context token."""
+    _WORKSPACE_CWD.reset(token)
+
+
+def get_workspace_cwd() -> Path | None:
+    """Return the bound workspace directory, if any."""
+    return _WORKSPACE_CWD.get()
+
+
+def resolve_workspace_path(path: str | Path) -> Path:
+    """Resolve relative paths against the bound workspace cwd when active."""
+    target = Path(path)
+    if target.is_absolute():
+        return target
+    bound = get_workspace_cwd()
+    if bound is not None:
+        return bound / target
+    return target
 
 
 def is_subpath(target: Path, base: Path) -> bool:

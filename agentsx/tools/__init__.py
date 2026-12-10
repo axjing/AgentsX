@@ -17,10 +17,13 @@ Toolset support (inspired by Hermes-Agent's toolset composition):
 """
 
 import inspect
+import json
+import re
 import sys
 import types
 import typing
 from collections.abc import Callable
+from contextvars import ContextVar, Token
 from enum import Enum
 from typing import Any, TypeVar
 
@@ -106,7 +109,8 @@ class ToolSpec:
     async def call(self, **kwargs: object) -> ToolResult:
         """Execute the tool and return a structured ToolResult."""
         try:
-            result = self.fn(**kwargs)
+            coerced = _coerce_tool_arguments(self.fn, dict(kwargs))
+            result = self.fn(**coerced)
             if inspect.iscoroutine(result):
                 result = await result
             return ToolResult(
@@ -191,7 +195,7 @@ class ToolRegistry:
         """Check if a tool exists in the registry."""
         return name in self._tools
 
-    async def call(self, name: str, **kwargs: object) -> ToolResult:
+    async def call(self, name: str, /, **kwargs: object) -> ToolResult:
         """Look up and call a tool by name, returning a ToolResult."""
         tool = self.get(name)
         if tool is None:
@@ -201,6 +205,20 @@ class ToolRegistry:
                 content=f"Unknown tool: '{name}'",
                 error=ToolError(f"Unknown tool: '{name}'"),
             )
+        return await self._execute_tool_call(tool, **kwargs)
+
+    async def _execute_tool_call(
+        self,
+        tool: ToolSpec,
+        **kwargs: object,
+    ) -> ToolResult:
+        """Execute *tool* while ensuring this registry is bound in ContextVar."""
+        if _CURRENT_REGISTRY_VAR.get() is None:
+            token = bind_tool_registry(self)
+            try:
+                return await tool.call(**kwargs)
+            finally:
+                reset_tool_registry(token)
         return await tool.call(**kwargs)
 
     # ── Listing (respects toolset filters) ───────────────────
@@ -248,6 +266,45 @@ class ToolRegistry:
             ts = t.toolset or "_ungrouped"
             groups.setdefault(ts, []).append(t)
         return groups
+
+    def format_toolset_catalog(self) -> str:
+        """Describe disabled toolsets when progressive tool loading is active."""
+        if not self._toolset_mode:
+            return ""
+        disabled: list[str] = []
+        for name, specs in sorted(self.list_toolsets().items()):
+            if name == "_ungrouped" or name in self._enabled_toolsets:
+                continue
+            names = ", ".join(s.name for s in specs if s.check_fn())
+            if names:
+                disabled.append(f"- **{name}**: {names}")
+        if not disabled:
+            return ""
+        header = (
+            "## Deferred Toolsets (call tool_request_toolset to activate on demand):"
+        )
+        return "\n".join([header, *disabled])
+
+
+_CURRENT_REGISTRY_VAR: ContextVar[ToolRegistry | None] = ContextVar(
+    "agentsx_current_tool_registry",
+    default=None,
+)
+
+
+def bind_tool_registry(registry: ToolRegistry | None) -> Token[ToolRegistry | None]:
+    """Bind *registry* to the current async execution context."""
+    return _CURRENT_REGISTRY_VAR.set(registry)
+
+
+def reset_tool_registry(token: Token[ToolRegistry | None]) -> None:
+    """Restore a previously bound ToolRegistry context token."""
+    _CURRENT_REGISTRY_VAR.reset(token)
+
+
+def get_current_tool_registry() -> ToolRegistry | None:
+    """Return the ToolRegistry bound to the current async context, if any."""
+    return _CURRENT_REGISTRY_VAR.get()
 
 
 def tool(
@@ -386,3 +443,84 @@ def _build_schema_type(annotation: type) -> dict[str, object]:
     # Primitive types
     type_name = getattr(annotation, "__name__", str(annotation))
     return {"type": _JSON_TYPE_MAP.get(type_name, "string")}
+
+
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
+_FLOAT_STR_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _unwrap_optional(annotation: object) -> object:
+    """Return the primary non-None type inside an Optional/Union annotation."""
+    origin = getattr(annotation, "__origin__", None)
+    is_union = origin is typing.Union or (
+        sys.version_info >= (3, 10) and origin is types.UnionType
+    )
+    if not is_union:
+        return annotation
+    non_none = [a for a in typing.get_args(annotation) if a is not type(None)]
+    return non_none[0] if len(non_none) == 1 else annotation
+
+
+def _coerce_single_value(value: object, target_type: object) -> object:
+    """Coerce stringified LLM tool arguments into their annotated Python types."""
+    if not isinstance(value, str):
+        if (
+            target_type is float
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+        ):
+            return float(value)
+        return value
+
+    stripped = value.strip()
+    if target_type is int and _INT_STR_RE.match(stripped):
+        return int(stripped)
+    if target_type is float and _FLOAT_STR_RE.match(stripped):
+        return float(stripped)
+    if target_type is bool:
+        low = stripped.lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+
+    origin = getattr(target_type, "__origin__", None)
+    if origin in (list, tuple, set) and stripped.startswith("["):
+        try:
+            parsed_seq: object = json.loads(stripped)
+            if isinstance(parsed_seq, list):
+                if origin is tuple:
+                    return tuple(parsed_seq)
+                if origin is set:
+                    return set(parsed_seq)
+                return parsed_seq
+        except json.JSONDecodeError:
+            return value
+    if origin is dict and stripped.startswith("{"):
+        try:
+            parsed_dict: object = json.loads(stripped)
+            if isinstance(parsed_dict, dict):
+                return parsed_dict
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _coerce_tool_arguments(
+    fn: Callable[..., Any],
+    kwargs: dict[str, object],
+) -> dict[str, object]:
+    """Conservatively coerce mismatched stringified values against *fn* types."""
+    try:
+        sig = inspect.signature(fn)
+    except (ValueError, TypeError):
+        return kwargs
+
+    out = dict(kwargs)
+    for name, val in kwargs.items():
+        param = sig.parameters.get(name)
+        if param is None or param.annotation is inspect.Parameter.empty:
+            continue
+        target = _unwrap_optional(param.annotation)
+        out[name] = _coerce_single_value(val, target)
+    return out

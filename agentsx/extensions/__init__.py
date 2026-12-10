@@ -18,16 +18,20 @@ from agentsx.extensions.api import (
     EVENT_PRE_TOOL_CALL,
     EVENT_SESSION_END,
     EVENT_SESSION_START,
+    CommandHandler,
     ExtensionAPI,
     ExtensionEvent,
     Handler,
     InterceptorEvent,
+    PromptHook,
+    RegisteredCommand,
 )
 from agentsx.extensions.discovery import discover_extensions
 
 __all__ = [
     "ALL_EVENTS",
     "ALL_INTERCEPTOR_EVENTS",
+    "CommandHandler",
     "EVENT_ON_ERROR",
     "EVENT_ON_LOOP_END",
     "EVENT_ON_LOOP_START",
@@ -44,5 +48,7 @@ __all__ = [
     "ExtensionEvent",
     "Handler",
     "InterceptorEvent",
+    "PromptHook",
+    "RegisteredCommand",
     "discover_extensions",
 ]

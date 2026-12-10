@@ -4,6 +4,7 @@ Provides lightweight task list and progress tracking for multi-step goals.
 Inspired by Claude Code scratchpad and OpenHands todo tracker.
 """
 
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -102,10 +103,25 @@ class TaskPlan:
         return "\n".join(lines)
 
 
-# Singleton instance for active runtime session
+# Fallback singleton for legacy synchronous callers outside runtime context
 _active_plan = TaskPlan()
+_ACTIVE_PLAN_VAR: ContextVar[TaskPlan | None] = ContextVar(
+    "agentsx_active_plan",
+    default=None,
+)
+
+
+def set_active_plan(plan: TaskPlan | None) -> Token[TaskPlan | None]:
+    """Bind a TaskPlan to the current async execution context."""
+    return _ACTIVE_PLAN_VAR.set(plan)
+
+
+def reset_active_plan(token: Token[TaskPlan | None]) -> None:
+    """Restore the previous TaskPlan context binding."""
+    _ACTIVE_PLAN_VAR.reset(token)
 
 
 def get_active_plan() -> TaskPlan:
-    """Return the global active task plan singleton."""
-    return _active_plan
+    """Return the context-local task plan, falling back to module default."""
+    bound = _ACTIVE_PLAN_VAR.get()
+    return bound if bound is not None else _active_plan

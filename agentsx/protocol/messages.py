@@ -6,6 +6,7 @@ shared across the agent loop, providers, tools, sessions, and
 security layers.
 """
 
+import base64
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -64,8 +65,6 @@ class ContentPart:
 
     @classmethod
     def make_image_file(cls, path: str, detail: str = "auto") -> "ContentPart":
-        import base64
-
         file_path = Path(path)
         data = file_path.read_bytes()
         encoded = base64.b64encode(data).decode("ascii")
@@ -93,8 +92,6 @@ class ContentPart:
     @classmethod
     def make_audio_file(cls, path: str) -> "ContentPart":
         """Create an audio content part from a local file (base64)."""
-        import base64
-
         file_path = Path(path)
         data = file_path.read_bytes()
         encoded = base64.b64encode(data).decode("ascii")
@@ -122,8 +119,6 @@ class ContentPart:
     @classmethod
     def make_video_file(cls, path: str) -> "ContentPart":
         """Create a video content part from a local file (base64)."""
-        import base64
-
         file_path = Path(path)
         data = file_path.read_bytes()
         encoded = base64.b64encode(data).decode("ascii")

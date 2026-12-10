@@ -44,6 +44,9 @@ class AgentsXSettings(BaseSettings):
     max_steps: int = Field(default=25, ge=1, le=200)
     """Maximum tool-calling iterations per conversation."""
 
+    compact_max_tokens: int = Field(default=80000, ge=0)
+    """Token budget threshold for auto compaction (0 = message count only)."""
+
     system_prompt: str = (
         "You are a helpful AI assistant. Whenever you write or modify code, "
         "actively verify your changes using appropriate test commands before "
@@ -62,6 +65,9 @@ class AgentsXSettings(BaseSettings):
     # ── Security ──
     policy_default: str = "prompt"
     """Default security policy: ``"allow"``, ``"prompt"``, or ``"forbidden"``."""
+
+    sandbox_mode: str = "off"
+    """OS subprocess sandbox mode: ``"off"``, ``"auto"``, or ``"strict"``."""
 
     # ── Provider: OpenAI ──
     openai_api_key: str = ""
@@ -117,6 +123,12 @@ class AgentsXSettings(BaseSettings):
     # ── Tools ──
     tool_timeout: int = Field(default=30, ge=1, le=600)
     """Default tool execution timeout in seconds."""
+
+    exec_timeout: int = Field(default=120, ge=1, le=3600)
+    """Default shell command execution timeout in seconds."""
+
+    shell: str = ""
+    """Shell override (e.g. pwsh, powershell, cmd, bash). Empty = auto-detect."""
 
     # ── High Availability ──
     provider_retry_count: int = Field(default=3, ge=0, le=10)

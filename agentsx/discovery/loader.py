@@ -48,37 +48,64 @@ def parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
             continue
 
         if stripped.startswith("- "):
-            item = stripped[2:].strip().strip('"').strip("'")
+            item_raw = stripped[2:].strip()
             if current_list_key:
                 if not isinstance(parsed.get(current_list_key), list):
                     parsed[current_list_key] = []
-                parsed[current_list_key].append(item)
+                if ":" in item_raw and not item_raw.startswith(('"', "'")):
+                    sub_k, _, sub_v = item_raw.partition(":")
+                    parsed[current_list_key].append(
+                        {sub_k.strip(): _coerce_scalar(sub_v)}
+                    )
+                else:
+                    parsed[current_list_key].append(item_raw.strip('"').strip("'"))
+            continue
+
+        if (
+            current_list_key
+            and line.startswith((" ", "\t"))
+            and isinstance(parsed.get(current_list_key), list)
+            and parsed[current_list_key]
+            and isinstance(parsed[current_list_key][-1], dict)
+            and ":" in stripped
+        ):
+            sub_k, _, sub_v = stripped.partition(":")
+            parsed[current_list_key][-1][sub_k.strip()] = _coerce_scalar(sub_v)
             continue
 
         if ":" in stripped:
             key, _, value = stripped.partition(":")
             key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if not value:
+            clean_val = value.strip().strip('"').strip("'")
+            if not clean_val:
                 current_list_key = key
                 parsed[key] = []
             else:
                 current_list_key = None
-                if value.lower() in ("true", "yes"):
-                    parsed[key] = True
-                elif value.lower() in ("false", "no"):
-                    parsed[key] = False
-                elif value.startswith("[") and value.endswith("]"):
+                if clean_val.startswith("[") and clean_val.endswith("]"):
                     items = [
                         x.strip().strip('"').strip("'")
-                        for x in value[1:-1].split(",")
+                        for x in clean_val[1:-1].split(",")
                         if x.strip()
                     ]
                     parsed[key] = items
                 else:
-                    parsed[key] = value
+                    parsed[key] = _coerce_scalar(value)
+
+    if "allowed-tools" in parsed and "allowed_tools" not in parsed:
+        parsed["allowed_tools"] = parsed["allowed-tools"]
 
     return parsed, body
+
+
+def _coerce_scalar(raw_value: str) -> Any:
+    """Convert a scalar frontmatter value string into bool or str."""
+    value = raw_value.strip().strip('"').strip("'")
+    if value.lower() in ("true", "yes"):
+        return True
+    if value.lower() in ("false", "no"):
+        return False
+    return value
 
 
 def _parse_list_field(data: dict[str, Any], field: str) -> None:
@@ -207,6 +234,8 @@ def scan_skills(base_dir: Path) -> list[DiscoveredSkill]:
 
             ref_path = entry / "references"
             resource_dir: Path | None = ref_path if ref_path.is_dir() else None
+            scripts_path = entry / "scripts"
+            scripts_dir: Path | None = scripts_path if scripts_path.is_dir() else None
 
             skills.append(
                 DiscoveredSkill(
@@ -217,6 +246,7 @@ def scan_skills(base_dir: Path) -> list[DiscoveredSkill]:
                     version=str(front.get("version", "0.1.0")),
                     trigger_patterns=trigger_patterns,
                     resource_dir=resource_dir,
+                    scripts_dir=scripts_dir,
                 ),
             )
         except (OSError, UnicodeDecodeError) as exc:
@@ -228,49 +258,78 @@ def scan_skills(base_dir: Path) -> list[DiscoveredSkill]:
 # ── Aggregated discovery ────────────────────────────────────
 
 
-def discover_commands() -> list[DiscoveredCommand]:
-    """Discover commands from all standard locations.
+def discover_commands(project_dir: Path | None = None) -> list[DiscoveredCommand]:
+    """Discover commands from global and project-local directories.
 
     Search order (later overrides earlier):
-    1. User global: ``~/.agentsx/commands/``
-    2. Project local: ``<cwd>/.agentsx/commands/``
+    1. User global: ``~/.claude/commands/``, ``~/.agentsx/commands/``
+       (or ``<discovery_dir>/commands/`` when configured)
+    2. Project local: ``<project>/.claude/commands/``, ``<project>/.agentsx/commands/``
     """
     settings = get_settings()
-    base = Path(settings.discovery_dir or Path.home() / ".agentsx")
-
-    user_commands: dict[str, DiscoveredCommand] = {
-        cmd.name: cmd for cmd in scan_commands(base / "commands")
-    }
-
-    project_dir = Path.cwd() / ".agentsx" / "commands"
-    project_commands: dict[str, DiscoveredCommand] = (
-        {cmd.name: cmd for cmd in scan_commands(project_dir)}
-        if project_dir.is_dir()
-        else {}
+    proj_root = project_dir or Path.cwd()
+    candidate_dirs: list[Path] = []
+    if settings.discovery_dir:
+        candidate_dirs.append(Path(settings.discovery_dir) / "commands")
+    else:
+        home = Path.home()
+        candidate_dirs.extend(
+            [
+                home / ".claude" / "commands",
+                home / ".agentsx" / "commands",
+            ]
+        )
+    candidate_dirs.extend(
+        [
+            proj_root / ".claude" / "commands",
+            proj_root / ".agentsx" / "commands",
+        ]
     )
 
-    merged = {**user_commands, **project_commands}
+    merged: dict[str, DiscoveredCommand] = {}
+    for cmd_dir in candidate_dirs:
+        if not cmd_dir.is_dir():
+            continue
+        for cmd in scan_commands(cmd_dir):
+            merged[cmd.name] = cmd
     return list(merged.values())
 
 
-def discover_skills() -> list[DiscoveredSkill]:
-    """Discover skills from all standard locations.
+def discover_skills(project_dir: Path | None = None) -> list[DiscoveredSkill]:
+    """Discover skills from standard and compatible ecosystem directories.
 
     Search order (later overrides earlier):
-    1. User global: ``~/.agentsx/skills/``
-    2. Project local: ``<cwd>/.agentsx/skills/``
+    1. Global: ``~/.agents/skills/``, ``~/.claude/skills/``, ``~/.agentsx/skills/``
+       (or ``<discovery_dir>/skills/`` when ``AGENTSX_DISCOVERY_DIR`` is set)
+    2. Project: ``<project>/.agents/skills/``, ``<project>/.claude/skills/``,
+       ``<project>/.agentsx/skills/``
     """
     settings = get_settings()
-    base = Path(settings.discovery_dir or Path.home() / ".agentsx")
-
-    user_skills: dict[str, DiscoveredSkill] = {
-        sk.name: sk for sk in scan_skills(base / "skills")
-    }
-
-    project_dir = Path.cwd() / ".agentsx" / "skills"
-    project_skills: dict[str, DiscoveredSkill] = (
-        {sk.name: sk for sk in scan_skills(project_dir)} if project_dir.is_dir() else {}
+    proj_root = project_dir or Path.cwd()
+    candidate_dirs: list[Path] = []
+    if settings.discovery_dir:
+        candidate_dirs.append(Path(settings.discovery_dir) / "skills")
+    else:
+        home = Path.home()
+        candidate_dirs.extend(
+            [
+                home / ".agents" / "skills",
+                home / ".claude" / "skills",
+                home / ".agentsx" / "skills",
+            ]
+        )
+    candidate_dirs.extend(
+        [
+            proj_root / ".agents" / "skills",
+            proj_root / ".claude" / "skills",
+            proj_root / ".agentsx" / "skills",
+        ]
     )
 
-    merged = {**user_skills, **project_skills}
+    merged: dict[str, DiscoveredSkill] = {}
+    for skill_dir in candidate_dirs:
+        if not skill_dir.is_dir():
+            continue
+        for sk in scan_skills(skill_dir):
+            merged[sk.name] = sk
     return list(merged.values())

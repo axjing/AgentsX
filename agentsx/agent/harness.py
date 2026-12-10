@@ -16,13 +16,25 @@ from pathlib import Path
 
 from agentsx.agent.loop import ApprovalCallback, run_agent_loop
 from agentsx.context.compaction import compact_messages, should_compact
-from agentsx.extensions.api import ExtensionAPI
+from agentsx.context.trajectory import Trajectory
+from agentsx.extensions.api import (
+    EVENT_SESSION_END,
+    EVENT_SESSION_START,
+    ExtensionAPI,
+    ExtensionEvent,
+)
 from agentsx.protocol.errors import SessionError
-from agentsx.protocol.events import AgentEvent, ModelResponseEvent
+from agentsx.protocol.events import (
+    AgentEvent,
+    ErrorEvent,
+    ModelResponseEvent,
+    ToolExecutionEvent,
+)
 from agentsx.protocol.messages import AgentMessage, MessageRole
-from agentsx.provider import Provider
+from agentsx.provider import Provider, estimate_cost_usd
 from agentsx.security.policy import ExecutionPolicy
 from agentsx.session.protocol import SessionBackend
+from agentsx.session.snapshot import SessionSnapshot
 from agentsx.tools import ToolRegistry
 
 EventListener = Callable[[AgentEvent], None]
@@ -61,6 +73,12 @@ class AgentHarness:
         session_store: SessionBackend | None = None,
         session_id: str = "",
         approval_callback: ApprovalCallback | None = None,
+        workspace_root: Path | None = None,
+        enable_verifier: bool = True,
+        enable_crystallizer: bool = True,
+        auto_verify: bool = False,
+        verify_command: str = "",
+        max_cost_usd: float = 0.0,
     ) -> None:
         """Initialise the harness.
 
@@ -74,6 +92,9 @@ class AgentHarness:
             session_store: Optional session store for compaction.
             session_id: Session ID for compaction entry recording.
             approval_callback: Optional async callback for tool execution confirmation.
+            workspace_root: Optional workspace directory for memory & verification.
+            enable_verifier: Enable proactive syntax check after file mutations.
+            enable_crystallizer: Enable automatic RSI failure-recovery memory rules.
         """
         self._provider = provider
         self._system_prompt = system_prompt
@@ -84,7 +105,15 @@ class AgentHarness:
         self._session_store = session_store
         self._session_id = session_id
         self._approval_callback = approval_callback
+        self._workspace_root = workspace_root.resolve() if workspace_root else None
+        self._enable_verifier = enable_verifier
+        self._enable_crystallizer = enable_crystallizer
+        self._auto_verify = auto_verify
+        self._verify_command = verify_command
+        self._max_cost_usd = max_cost_usd
+        self._session_started = False
         self._messages: list[AgentMessage] = []
+        self._turn_snapshots: list[SessionSnapshot] = []
         self._cancelled = False
         self._listeners: list[EventListener] = []
         self._follow_up_queue: deque[str] = deque()
@@ -92,9 +121,11 @@ class AgentHarness:
         self._total_prompt_tokens: int = 0
         self._total_completion_tokens: int = 0
         self._total_cached_tokens: int = 0
+        self._trajectory = Trajectory(session_id=session_id)
+        self._traj_step: int = 0
 
         effective_system_prompt = system_prompt or ""
-        memory_content = self._load_persistent_memory()
+        memory_content = self._load_persistent_memory(self._workspace_root)
         if memory_content:
             if effective_system_prompt:
                 effective_system_prompt += f"\n\n{memory_content}"
@@ -107,10 +138,13 @@ class AgentHarness:
             )
 
     @staticmethod
-    def _load_persistent_memory() -> str:
-        """Load persistent guidelines from project and global memory.md."""
+    def _load_persistent_memory(workspace_root: Path | None = None) -> str:
+        """Load project instructions and persistent memory files."""
+        root = workspace_root or Path.cwd()
         candidates = [
-            (Path.cwd() / ".agentsx" / "memory.md", "Project Memory & Learned Rules"),
+            (root / "AGENTS.md", "Project Agent Instructions (AGENTS.md)"),
+            (root / "CLAUDE.md", "Project Instructions (CLAUDE.md)"),
+            (root / ".agentsx" / "memory.md", "Project Memory & Learned Rules"),
             (Path.home() / ".agentsx" / "memory.md", "Global Learned Rules"),
         ]
         snippets: list[str] = []
@@ -156,6 +190,16 @@ class AgentHarness:
             "cached_tokens": self._total_cached_tokens,
         }
 
+    @property
+    def total_cost_usd(self) -> float | None:
+        """Estimated cumulative session cost in USD, if pricing is known."""
+        return estimate_cost_usd(self._provider.model.id, self.token_stats)
+
+    @property
+    def trajectory(self) -> Trajectory:
+        """Recorded decision and tool-execution trajectory for this session."""
+        return self._trajectory
+
     # -- Public API --
 
     def load_messages(self, messages: list[AgentMessage]) -> None:
@@ -183,6 +227,16 @@ class AgentHarness:
             AgentEvent items from the agent loop.
         """
         self._cancelled = False
+        if not self._session_started:
+            self._session_started = True
+            if self._extensions is not None:
+                await self._extensions.emit(
+                    ExtensionEvent(
+                        type=EVENT_SESSION_START,
+                        data={"session_id": self._session_id},
+                    )
+                )
+
         if isinstance(user_input, AgentMessage):
             self._messages.append(user_input)
         else:
@@ -190,7 +244,11 @@ class AgentHarness:
                 AgentMessage(role=MessageRole.USER, content=user_input),
             )
 
-        async for event in self._run_loop(timeout=timeout):
+        turn_snapshot = SessionSnapshot(
+            session_id=self._session_id or "default",
+            base_dir=self._workspace_root or Path.cwd(),
+        )
+        async for event in self._run_loop(timeout=timeout, snapshot=turn_snapshot):
             yield event
 
         # Drain follow-up queue after the main loop completes
@@ -199,8 +257,11 @@ class AgentHarness:
             self._messages.append(
                 AgentMessage(role=MessageRole.USER, content=follow_up_msg),
             )
-            async for event in self._run_loop(timeout=timeout):
+            async for event in self._run_loop(timeout=timeout, snapshot=turn_snapshot):
                 yield event
+
+        if turn_snapshot.file_count > 0:
+            self._turn_snapshots.append(turn_snapshot)
 
     def subscribe(self, listener: EventListener) -> Callable[[], None]:
         """Register an event listener.
@@ -313,14 +374,38 @@ class AgentHarness:
         self._total_prompt_tokens = 0
         self._total_completion_tokens = 0
         self._total_cached_tokens = 0
+        self._trajectory = Trajectory(session_id=self._session_id)
+        self._traj_step = 0
+
+    def pop_last_snapshot(self) -> SessionSnapshot | None:
+        """Pop and return the most recent turn file snapshot, if any."""
+        if self._turn_snapshots:
+            return self._turn_snapshots.pop()
+        return None
+
+    async def aclose(self) -> None:
+        """Emit session end lifecycle event if the session was started."""
+        if self._session_started and self._extensions is not None:
+            await self._extensions.emit(
+                ExtensionEvent(
+                    type=EVENT_SESSION_END,
+                    data={"session_id": self._session_id},
+                )
+            )
+        self._session_started = False
 
     # -- Internals --
 
-    async def _run_loop(self, timeout: float = 0) -> AsyncIterator[AgentEvent]:
+    async def _run_loop(
+        self,
+        timeout: float = 0,
+        snapshot: SessionSnapshot | None = None,
+    ) -> AsyncIterator[AgentEvent]:
         """Run the agent loop and dispatch events to subscribers.
 
         Args:
             timeout: Wall-clock timeout in seconds (0 = disabled).
+            snapshot: Optional turn-level file snapshot for rollback.
 
         Yields:
             AgentEvent items from the agent loop.
@@ -335,13 +420,41 @@ class AgentHarness:
             timeout=timeout,
             steer_queue=self._steer_queue,
             approval_callback=self._approval_callback,
+            workspace_root=self._workspace_root,
+            enable_verifier=self._enable_verifier,
+            enable_crystallizer=self._enable_crystallizer,
+            snapshot=snapshot,
+            auto_verify=self._auto_verify,
+            verify_command=self._verify_command,
+            max_cost_usd=self._max_cost_usd,
         ):
             if self._cancelled:
                 break
-            if isinstance(event, ModelResponseEvent) and event.usage:
-                self._total_prompt_tokens += event.usage.get("prompt_tokens", 0)
-                self._total_completion_tokens += event.usage.get("completion_tokens", 0)
-                self._total_cached_tokens += event.usage.get("cached_tokens", 0)
+            if isinstance(event, ModelResponseEvent) and not event.delta:
+                if event.content:
+                    self._traj_step += 1
+                    self._trajectory.add_think(self._traj_step, event.content)
+                if event.usage:
+                    self._total_prompt_tokens += event.usage.get("prompt_tokens", 0)
+                    self._total_completion_tokens += event.usage.get(
+                        "completion_tokens", 0
+                    )
+                    self._total_cached_tokens += event.usage.get("cached_tokens", 0)
+            elif isinstance(event, ToolExecutionEvent):
+                self._traj_step += 1
+                self._trajectory.add_tool_call(
+                    self._traj_step,
+                    event.tool_call.name,
+                    event.tool_call.arguments,
+                )
+                self._trajectory.add_tool_result(
+                    self._traj_step,
+                    event.result.content,
+                    success=event.result.is_success,
+                    tool_name=event.tool_call.name,
+                )
+            elif isinstance(event, ErrorEvent):
+                self._trajectory.add_error(self._traj_step, str(event.error))
 
             for listener in self._listeners:
                 try:

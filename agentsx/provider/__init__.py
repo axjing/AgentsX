@@ -14,6 +14,7 @@ from agentsx.provider.abc import Model, Provider
 from agentsx.provider.catalog import (
     ProviderEntry,
     clear_catalog_cache,
+    estimate_cost_usd,
     load_merged_catalog,
     resolve_model,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "_resolve_provider_kwargs",
     "clear_catalog_cache",
     "create_provider",
+    "estimate_cost_usd",
     "get_profile",
     "load_merged_catalog",
     "register_provider",

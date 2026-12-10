@@ -6,10 +6,15 @@ Design constraints:
     - Exceptions in extension handlers are caught and logged (never crash the loop).
 """
 
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+from agentsx.extensions.discovery import discover_extensions
+from agentsx.tools import ToolSpec
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +139,22 @@ class InterceptorEvent(ExtensionEvent):
 Handler = Callable[[ExtensionEvent], Awaitable[None]]
 """Signature for extension event handlers."""
 
+CommandHandler = Callable[[str], str | Awaitable[str]]
+"""Signature for plugin-registered slash command handlers."""
+
+PromptHook = Callable[[], str | Awaitable[str]]
+"""Signature for plugin system-prompt fragment providers."""
+
+
+@dataclass
+class RegisteredCommand:
+    """Slash command registered by a plugin/extension."""
+
+    name: str
+    handler: CommandHandler
+    description: str = ""
+
+
 # ── Extension API ─────────────────────────────────────────
 
 
@@ -153,6 +174,15 @@ class ExtensionAPI:
 
     def __init__(self) -> None:
         self._handlers: dict[str, list[Handler]] = {}
+        self._tools: list[ToolSpec] = []
+        self._commands: dict[str, RegisteredCommand] = {}
+        self._prompt_hooks: list[PromptHook] = []
+        self._loaded_names: list[str] = []
+
+    @property
+    def loaded_extensions(self) -> list[str]:
+        """Names of loaded extensions in load order."""
+        return list(self._loaded_names)
 
     # ── Public API ─────────────────────────────────────────
 
@@ -163,6 +193,52 @@ class ExtensionAPI:
         they are invoked in registration order.
         """
         self._handlers.setdefault(event_type, []).append(handler)
+
+    def register_tool(self, spec: ToolSpec) -> None:
+        """Register a custom ToolSpec provided by an extension."""
+        self._tools.append(spec)
+
+    def get_registered_tools(self) -> list[ToolSpec]:
+        """Return all tools registered by extensions."""
+        return list(self._tools)
+
+    def register_command(
+        self,
+        name: str,
+        handler: CommandHandler,
+        description: str = "",
+    ) -> None:
+        """Register a custom REPL slash command (without leading slash)."""
+        clean_name = name.strip().lstrip("/")
+        if clean_name:
+            self._commands[clean_name] = RegisteredCommand(
+                name=clean_name,
+                handler=handler,
+                description=description,
+            )
+
+    def get_registered_commands(self) -> dict[str, RegisteredCommand]:
+        """Return mapping of plugin-registered slash command names to specs."""
+        return dict(self._commands)
+
+    def on_system_prompt(self, hook: PromptHook) -> None:
+        """Register a hook providing additional system prompt context."""
+        self._prompt_hooks.append(hook)
+
+    async def collect_system_prompts(self) -> list[str]:
+        """Invoke all system prompt hooks with exception isolation."""
+        snippets: list[str] = []
+        for hook in self._prompt_hooks:
+            try:
+                res = hook()
+                if inspect.isawaitable(res):
+                    res = await res
+                text = str(res).strip()
+                if text:
+                    snippets.append(text)
+            except Exception:  # noqa: BLE001
+                logger.exception("Extension system prompt hook failed")
+        return snippets
 
     async def emit(self, event: ExtensionEvent) -> None:
         """Fire an observer event to all registered handlers.
@@ -218,6 +294,7 @@ class ExtensionAPI:
                     setup = ep.load()
                     if callable(setup):
                         setup(self)
+                        self._loaded_names.append(f"entry_point:{ep.name}")
                 except Exception:  # noqa: BLE001
                     logger.exception(
                         "Failed to load extension '%s'",
@@ -233,22 +310,24 @@ class ExtensionAPI:
         include_user: bool = True,
         include_project: bool = True,
         include_builtin: bool = True,
+        project_dir: Path | None = None,
     ) -> None:
         """Discover and load extensions from all enabled sources.
 
         Uses multi-source discovery (entry points, user dir, project dir,
         built-in).  Each source provides a ``setup(api)`` callable.
         """
-        from agentsx.extensions.discovery import discover_extensions
-
         extensions = discover_extensions(
             include_entry_points=include_entry_points,
             include_user=include_user,
             include_project=include_project,
             include_builtin=include_builtin,
+            project_dir=project_dir,
         )
         for name, setup_fn in extensions.items():
             try:
                 setup_fn(self)
+                if name not in self._loaded_names:
+                    self._loaded_names.append(name)
             except Exception:  # noqa: BLE001
                 logger.exception("Failed to setup extension '%s'", name)

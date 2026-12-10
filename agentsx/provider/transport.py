@@ -148,7 +148,7 @@ async def _openai_parse_stream_impl(
                             entry["arguments"] += fn["arguments"]
 
         finish = first.get("finish_reason")
-        if finish == "tool_calls" and tool_deltas:
+        if finish in ("tool_calls", "stop") and tool_deltas:
             for entry in tool_deltas.values():
                 try:
                     args = json.loads(entry["arguments"]) if entry["arguments"] else {}
@@ -162,6 +162,21 @@ async def _openai_parse_stream_impl(
                     ),
                 )
             tool_deltas.clear()
+
+    if tool_deltas:
+        for entry in tool_deltas.values():
+            try:
+                args = json.loads(entry["arguments"]) if entry["arguments"] else {}
+            except json.JSONDecodeError:
+                args = {}
+            yield ToolCallStreamEvent(
+                tool_call=ToolCall(
+                    id=entry["id"],
+                    name=entry["name"],
+                    arguments=args,
+                ),
+            )
+        tool_deltas.clear()
 
 
 async def _anthropic_parse_stream_impl(
@@ -377,10 +392,28 @@ class AnthropicTransport(ProviderTransport):
             "max_tokens": max_tokens,
             "stream": True,
         }
-        if "system" in extra:
-            kwargs["system"] = extra["system"]
+        enable_cache = bool(extra.get("cache_control", True))
+        sys_val = extra.get("system")
+        if isinstance(sys_val, str) and sys_val:
+            if enable_cache:
+                kwargs["system"] = [
+                    {
+                        "type": "text",
+                        "text": sys_val,
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
+            else:
+                kwargs["system"] = sys_val
+        elif sys_val:
+            kwargs["system"] = sys_val
         if tools:
-            kwargs["tools"] = tools
+            if enable_cache:
+                cached_tools = [dict(t) for t in tools]
+                cached_tools[-1]["cache_control"] = {"type": "ephemeral"}
+                kwargs["tools"] = cached_tools
+            else:
+                kwargs["tools"] = tools
         return kwargs
 
     def parse_stream(self, response: Any) -> AsyncIterator[StreamEvent]:

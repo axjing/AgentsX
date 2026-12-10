@@ -57,9 +57,12 @@ def _discover_user_plugins() -> dict[str, ExtensionSetup]:
     return _discover_from_directory(plugin_dir, source="user")
 
 
-def _discover_project_plugins() -> dict[str, ExtensionSetup]:
-    """Discover extensions from .agentsx/extensions/ in the current directory."""
-    plugin_dir = Path.cwd() / ".agentsx" / "extensions"
+def _discover_project_plugins(
+    project_dir: Path | None = None,
+) -> dict[str, ExtensionSetup]:
+    """Discover extensions from .agentsx/extensions/ in the project directory."""
+    base = project_dir or Path.cwd()
+    plugin_dir = base / ".agentsx" / "extensions"
     return _discover_from_directory(plugin_dir, source="project")
 
 
@@ -112,6 +115,7 @@ def discover_extensions(
     include_user: bool = True,
     include_project: bool = True,
     include_builtin: bool = True,
+    project_dir: Path | None = None,
 ) -> dict[str, ExtensionSetup]:
     """Discover extensions from all enabled sources.
 
@@ -124,6 +128,7 @@ def discover_extensions(
         include_user: Whether to discover user-level extensions.
         include_project: Whether to discover project-level extensions.
         include_builtin: Whether to discover built-in extensions.
+        project_dir: Optional project root for ``.agentsx/extensions/``.
 
     Returns:
         Mapping of extension name to setup callable.
@@ -133,7 +138,7 @@ def discover_extensions(
     if include_builtin:
         merged.update(_discover_builtin_plugins())
     if include_project:
-        merged.update(_discover_project_plugins())
+        merged.update(_discover_project_plugins(project_dir=project_dir))
     if include_user:
         merged.update(_discover_user_plugins())
     if include_entry_points:

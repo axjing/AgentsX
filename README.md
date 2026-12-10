@@ -1,209 +1,141 @@
 # AgentsX
 
-Feature-rich, clean, efficient, extensible, highly available Agent Harness.
+A lightweight, strict-typed Python Agent Harness unifying an interactive terminal Copilot and an embeddable Python SDK — built around **reversible autonomy**, **local compound learning**, and **multi-model empirical evaluation**.
 
-A lightweight AI Agent runtime framework with ReAct loop, multi-Provider abstraction, risk-tiered tool system, multi-layer security, session management, extension API, and interactive CLI.
+## Why AgentsX
 
-## Features
-
-- **ReAct Agent Loop** -- async generator-driven think -> act -> observe -> repeat, max steps configurable
-- **Multi-Provider** -- 9 providers via profile system (OpenAI, Anthropic, Gemini, DeepSeek, Groq, OpenRouter, Ollama, vLLM, SGLang), Transport/Provider two-layer abstraction, GenericProvider covers any OpenAI-compatible endpoint
-- **Built-in Tools** -- @tool() decorator + ToolRegistry auto-registration + JSON Schema generation; organized by risk level (read/write/exec/web/orchestration/mcp)
-- **Multi-Layer Security** -- ExecutionPolicy (ALLOW/PROMPT/FORBIDDEN) + PathGuard (path traversal detection) + CommandGuard (command injection prevention) + ResourceLimits (output truncation)
-- **Context Management** -- auto context compaction (token-count + optional LLM summarization), CJK-aware token estimation, append-only compaction audit trail
-- **Session Management** -- JSONL file-tree (default) + SQLite with FTS5 (optional), SessionBackend Protocol, zero deps, O(1) append writes, branch support
-- **Extension API** -- ExtensionAPI observer pattern, 7 lifecycle events, exception isolation, entry_points discovery
-- **Interactive CLI** -- agentsx chat, prompt_toolkit, rich streaming, tool panels, slash commands, --workspace flag
+- **Dual-Surface Parity (Python SDK + CLI)** -- Embed `agentsx.ask(..., response_model=MySchema)` or `AgentRuntime` directly in Python pipelines while sharing identical tools, policies, skills, MCP servers, and session storage with the CLI.
+- **Reversible Autonomy by Default** -- Interactive `agentsx chat` defaults to `--mode reversible`: edits inside the bound workspace capture automatic pre-mutation `SessionSnapshot`s and run without popups, read-only/verification shell commands auto-allow, risky operations show unified diff previews with `[y/a/n]`, and `/undo` rolls back file mutations cleanly without discarding chat history.
+- **Multi-Model Cost Governance & Evaluation** -- Supports 10 cataloged providers (`openai`, `anthropic`, `gemini`, `deepseek`, `qwen`, `groq`, `openrouter`, `ollama`, `vllm`, `sglang`), per-1M pricing estimation (`/cost`), `--max-budget` USD circuit breakers, Anthropic `cache_control` prompt caching, `planner_model` / `executor_model` routing, and side-by-side benchmarking via `agentsx eval --models ...`.
+- **Local-Only Compound Learning** -- Captures reverted `/undo` & `/revert` diffs locally (`.agentsx/corrections.jsonl`, `.agentsx/memory.md` with provenance & `/memory prune`), recalls solved past sessions via SQLite FTS5, and distills trajectories into `SKILL.md` / `.md` commands via `/distill` (pure deterministic by default, opt-in `--llm`, optional `--verify <suite.json>`, and always requiring explicit `[y/N]` user confirmation before writing locally).
+- **Open Standards Ecosystem** -- Compatible with `SKILL.md` Level-1/2/3 bundles across `.agentsx/`, `.agents/`, and `.claude/` (`agentsx skills install|remove`), `stdio` + HTTP/SSE MCP servers (`agentsx mcp add|remove`), plugin extensions (`ExtensionAPI`), cross-platform OS subprocess sandboxing (`--sandbox auto|strict`), and built-in Cron scheduling with webhook/OS notifications (`Feishu`, `DingTalk`, `WeCom`, `Slack`, `Discord`, generic JSON, `file://`, OS desktop alerts).
 
 ## Quick Start
 
 ### Installation
 
 ```bash
-# From source
-git clone <repo-url>
-cd agentsx
 uv sync
-
-# Copy config template
 cp .env.example .env
-# Edit .env to add your API key
+# Or run the interactive setup wizard:
+uv run agentsx init
+```
 
-# Install provider optional deps (as needed)
-uv sync --extra openai      # OpenAI
-uv sync --extra anthropic   # Anthropic
+Optional SDK extras:
+
+```bash
+uv sync --extra openai
+uv sync --extra anthropic
 ```
 
 ### CLI Usage
 
 ```bash
-# Start interactive chat (default: gpt-4o)
-agentsx chat
+# Inspect environment, shell, sandbox, skills, and MCP readiness
+uv run agentsx doctor
 
-# Specify model
-agentsx chat --model claude-sonnet-4-20250514
+# Interactive chat (defaults to --mode reversible)
+uv run agentsx chat --workspace .
+uv run agentsx chat --continue --auto-verify --sandbox auto --max-budget 1.0
 
-# Disable tools
-agentsx chat --no-tools
+# Non-interactive single run & Unix piping
+uv run agentsx run "Summarize README.md" --quiet
+git diff | uv run agentsx run "Review these changes for bugs" --workspace .
 
-# Skip safety confirmation (ALLOW all tools)
-agentsx chat --allow-all
+# Side-by-side multi-model regression benchmark
+uv run agentsx eval suite.json --models gpt-4o-mini,deepseek-chat,qwen-plus --fail-on-error
 
-# Restrict file tools to a directory
-agentsx chat --workspace /path/to/project
-
-# Custom system prompt
-agentsx chat --system "You are a coding assistant."
+# Manage AgentSkills, MCP servers, and scheduled jobs
+uv run agentsx skills install https://github.com/org/skill-repo --scope project
+uv run agentsx mcp add sqlite uvx --arg mcp-server-sqlite
+uv run agentsx schedule add -n nightly -p "Run pytest" -c "0 2 * * *" --notify-os
+uv run agentsx schedule daemon
 ```
 
-### Python API
+### Python SDK
 
 ```python
 import asyncio
-from agentsx.agent.loop import run_agent_loop
-from agentsx.protocol.messages import AgentMessage, MessageRole
-from agentsx.provider import create_provider
-from agentsx.tools import ToolRegistry
-from agentsx.tools.builtin import ALL_TOOLS
-from agentsx.security import ExecutionPolicy
+from pydantic import BaseModel
+from agentsx import Agent, ask
 
-async def main():
-    provider = create_provider(model_name="gpt-4o")
-    tools = ToolRegistry()
-    tools.register_all(*ALL_TOOLS)
-    messages = [
-        AgentMessage(role=MessageRole.SYSTEM, content="You are a helpful assistant."),
-        AgentMessage(role=MessageRole.USER, content="Read README.md and summarize"),
-    ]
-    async for event in run_agent_loop(provider, messages, tools=tools, policy=ExecutionPolicy.default()):
-        print(event)
+
+class ReviewResult(BaseModel):
+    summary: str
+    risk_level: str
+
+
+async def main() -> None:
+    # One-shot structured output with schema injection and validation retries
+    review = await ask(
+        "Review agentsx/runtime.py architecture in 2 sentences.",
+        model_name="gpt-4o-mini",
+        workspace=".",
+        response_model=ReviewResult,
+    )
+    print(review.summary, review.risk_level)
+
+    # Stateful multi-turn session with reversible edits
+    async with Agent(model_name="gpt-4o", workspace=".", mode="reversible") as agent:
+        print(await agent.ask("Create a hello.py utility and test it."))
+
 
 asyncio.run(main())
 ```
 
-### Agent Class (Multi-Turn)
-
-```python
-from agentsx.agent import Agent
-
-async def main():
-    agent = Agent(model_name="gpt-4o")
-    async for event in agent.run("What is Python?"):
-        pass
-    async for event in agent.run("And Rust?"):
-        pass  # Remembers first turn
-    agent.clear_history()  # Keep system prompt
-```
-
 ## Architecture
-
-> Detailed technical solution: [docs/architecture.md](docs/architecture.md) · Usage tutorial: [docs/tutorial.md](docs/tutorial.md)
 
 ```
 agentsx/
-├── __init__.py           # Package entry
-├── config.py             # Settings (AGENTSX_* env vars)
-├── protocol/             # Data contract (messages, events, errors)
-│   ├── __init__.py       # Unified re-exports
-│   ├── messages.py       # AgentMessage, ToolCall, ContentPart, ToolResult
-│   ├── events.py         # All AgentEvent / StreamEvent types
-│   └── errors.py         # Exception hierarchy + error classification
-├── context/              # Context management
-│   ├── compaction.py     # Token-count based compaction (CJK-aware)
-│   ├── compaction_entry.py  # Append-only audit trail + replay
-│   ├── summarizer.py     # Semantic summaries
-│   ├── trajectory.py     # Think/tool_call/result/error tracking
-│   └── manager.py        # Unified interface
-├── provider/             # LLM provider abstraction
-│   ├── __init__.py       # Thin re-export
-│   ├── abc.py            # Provider ABC + Model class
-│   ├── converters.py     # Provider message format conversion
-│   ├── factory.py        # create_provider() factory
-│   ├── registry.py       # _PROVIDER_REGISTRY + register_provider()
-│   ├── transport.py      # ProviderTransport ABC, OpenAI/Anthropic adapters
-│   ├── generic.py        # GenericProvider (OpenAI-compatible endpoints)
-│   ├── profile.py        # 9 provider profiles (model aliases, URLs, env vars)
-│   └── retry.py          # Retry logic
-├── agent/                # Agent execution
-│   ├── loop.py           # run_agent_loop() — pure async generator
-│   ├── harness.py        # AgentHarness — stateful multi-turn wrapper
-│   ├── agent.py          # Agent convenience class
-│   └── subagent.py       # SubAgentRuntime
-├── tools/                # Tool system
-│   ├── __init__.py       # ToolSpec, ToolRegistry, @tool()
-│   └── builtin/          # Risk-tiered tools
-│       ├── read/           # file_read, file_glob, file_grep
-│       ├── write/          # file_write, file_edit
-│       ├── exec/           # shell (async, non-blocking)
-│       ├── web/            # web_fetch, web_search
-│       ├── orchestration/  # subagent
-│       └── mcp/            # MCP client (tool_mcp_call)
-├── security/             # Security engine
-│   ├── __init__.py       # Exports all security classes
-│   ├── policy.py         # ExecutionPolicy, Rule
-│   ├── path_guard.py     # PathGuard (symlink, junction, traversal)
-│   ├── command_guard.py  # CommandGuard (injection detection)
-│   └── resource_limits.py # ResourceLimits (output truncation)
-├── extensions/           # Extension system
-│   └── api.py            # ExtensionAPI (observer-only, 7 events)
-├── session/              # Session storage
-│   ├── __init__.py       # Session, SessionStore, SQLiteSessionStore
-│   ├── store.py          # JSONL file-tree (default)
-│   ├── sqlite_store.py   # SQLite with FTS5 (optional)
-│   └── protocol.py       # SessionBackend Protocol
-├── discovery/            # File-based command/skill discovery
-│   ├── loader.py         # Frontmatter parser + directory scanner
-│   └── models.py         # DiscoveredCommand, DiscoveredSkill
-├── workspace/            # Workspace awareness
-│   ├── manager.py        # WorkspaceManager (git detection, file counts)
-│   ├── git.py            # Git status watcher
-│   └── context_profile.py # Runtime posture detection (coding/general)
-├── orchestrator.py       # Sub-agent lifecycle manager
-└── cli/
-    ├── main.py           # typer entry: chat, run
-    ├── commands.py       # slash command implementations
-    └── repl.py           # REPL display + command dispatch
+├── __init__.py           # High-level exports (Agent, ask, AgentRuntime, ToolRegistry, ...)
+├── runtime.py            # AgentRuntime & RuntimeConfig (ContextVar session isolation)
+├── config.py             # Pydantic Settings (AGENTSX_* environment variables)
+├── protocol/             # Messages, ToolCall/ToolResult, AgentEvent, errors
+├── context/              # CJK-aware compaction, summarizer, TaskPlan, Trajectory
+├── provider/             # Catalog (catalog.toml + pricing), Transport, OpenAI/Anthropic/Generic
+├── agent/                # run_agent_loop, AgentHarness, Agent SDK, SubAgentRuntime,
+│                         # AutonomousCrystallizer, SkillDistiller/CorrectionLearner, Verifier
+├── tools/                # @tool(), ToolRegistry (schema coercion & lazy toolsets)
+│   └── builtin/          # read (incl. tool_repo_outline), write, exec (pwsh/bash + ProcessManager),
+│                         # web, mcp (stdio + HTTP/SSE), orchestration (skills/plan/memory/schedule/subagent)
+├── security/             # ExecutionPolicy (safe/reversible/interactive/auto), SavedRulesStore,
+│                         # PathGuard, CommandGuard, OS SandboxBackend, ResourceLimits
+├── extensions/           # ExtensionAPI lifecycle hooks, interceptors, tool/command registration
+├── discovery/            # Multi-path SKILL.md & .md command discovery (.agentsx/.agents/.claude)
+├── scheduler/            # Cross-platform Cron parser, JSON store, async daemon, Notifier
+├── session/              # Append-only JSONL store, SQLite + FTS5 search, SessionSnapshot rollback
+├── eval/                 # EvalRunner, multi-model matrix & candidate regression gate
+├── workspace/            # WorkspaceManager, GitWatcher, WorktreeSession, FileTreeIndex
+└── cli/                  # Typer CLI, interactive REPL (/undo, /cost, /distill, @file completion), wizard
 ```
 
-## Security
+## Security Model
 
-AgentsX implements multi-layer security:
+1. **ExecutionPolicy (`reversible` / `safe` / `interactive` / `auto`)**: Three-tier tool gating (`ALLOW` / `PROMPT` / `FORBIDDEN`), persistent `[a] always` saved rules, and automatic `SessionSnapshot` rollback via `/undo`.
+2. **PathGuard & CommandGuard**: Workspace confinement (`resolve_workspace_path`), symlink/junction traversal checks, and shell injection detection.
+3. **OS Sandbox Adapter (`AGENTSX_SANDBOX_MODE` / `--sandbox`)**: Wraps shell execution with `bwrap` (Linux), `sandbox-exec` SBPL profiles (macOS), or confined workspace environments (`env-confined` on Windows), failing closed under `strict` when kernel isolation is unavailable.
+4. **Local Privacy & Confirmation Gate**: Trajectory distillation and diff learning write strictly to local `.agentsx/` / `~/.agentsx/` paths and require explicit `[y/N]` confirmation before saving candidate skills or commands.
 
-1. **ExecutionPolicy** -- fnmatch pattern matching, three-tier decision (ALLOW/PROMPT/FORBIDDEN)
-2. **PathGuard** -- path traversal detection (../), symlink attack prevention, workspace boundary enforcement
-3. **CommandGuard** -- dangerous command detection (rm -rf /, fork bombs, mkfs) + shell injection pattern detection
-4. **ResourceLimits** -- automatic tool output truncation, per-tool-type limits
-
-## Configuration
-
-All config via `AGENTSX_*` environment variables (Pydantic Settings):
+## Selected Environment Variables
 
 | Variable | Default | Description |
-|----------|---------|-------------|
-| `AGENTSX_MODEL_NAME` | `gpt-4o` | Default LLM model |
-| `AGENTSX_API_KEY` | `""` | Default Provider API key |
-| `AGENTSX_API_BASE` | `""` | Custom API base URL |
-| `AGENTSX_MAX_STEPS` | `25` | Max tool-call iterations |
-| `AGENTSX_SYSTEM_PROMPT` | `"You are a helpful AI assistant."` | Default system prompt |
-| `AGENTSX_SESSION_DIR` | `~/.agentsx/sessions/` | Session storage directory |
-| `AGENTSX_POLICY_DEFAULT` | `"prompt"` | Default security policy |
-| `AGENTSX_OPENAI_API_KEY` | `""` | OpenAI API key |
-| `AGENTSX_ANTHROPIC_API_KEY` | `""` | Anthropic API key |
-| `AGENTSX_TOOL_TIMEOUT` | `30` | Tool execution timeout (seconds) |
-| `AGENTSX_MAX_TOOL_OUTPUT` | `50000` | Max tool output chars (0 = unlimited) |
+| :--- | :--- | :--- |
+| `AGENTSX_MODEL_NAME` | `gpt-4o` | Default LLM model ID |
+| `AGENTSX_API_KEY` | `""` | Default OpenAI-compatible API key |
+| `AGENTSX_OPENAI_API_KEY` / `AGENTSX_ANTHROPIC_API_KEY` | `""` | Provider-specific API keys (plus Gemini, DeepSeek, Groq, Qwen, OpenRouter) |
+| `AGENTSX_SHELL` | `""` | Shell override (`pwsh`, `powershell`, `cmd`, `bash`) |
+| `AGENTSX_SANDBOX_MODE` | `"off"` | OS subprocess sandbox mode (`off`, `auto`, `strict`) |
+| `AGENTSX_POLICY_DEFAULT` | `"prompt"` | Fallback security decision (`allow`, `prompt`, `forbidden`) |
+| `AGENTSX_MAX_STEPS` | `25` | Max ReAct iterations per turn |
+| `AGENTSX_COMPACT_MAX_TOKENS` | `80000` | Token budget before automatic context compaction |
 
-## Development
+## Development & Validation
 
 ```bash
 uv sync --extra dev
-
-# Lint
+uv run ruff format --check agentsx/ tests/
 uv run ruff check agentsx/ tests/
-
-# Type check
 uv run mypy agentsx/ tests/ --strict
-
-# Test
 uv run python -m pytest -v
 ```
 

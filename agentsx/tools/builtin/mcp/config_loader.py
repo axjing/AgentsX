@@ -1,8 +1,8 @@
 """MCP server configuration loader and tool registration.
 
 Discovers external MCP server definitions from ./.agentsx/mcp.json
-and ~/.agentsx/mcp.json, connects via stdio transport, and registers
-discovered tools into ToolRegistry.
+and ~/.agentsx/mcp.json, connects via stdio or HTTP/SSE transport,
+and registers discovered tools into ToolRegistry.
 """
 
 import json
@@ -24,25 +24,6 @@ def load_mcp_configs(
     Candidate paths:
         1. ``~/.agentsx/mcp.json`` (user-global)
         2. ``./.agentsx/mcp.json`` (project-specific, overrides global)
-
-    Format::
-
-        {
-            "mcpServers": {
-                "server-name": {
-                    "command": "uvx",
-                    "args": ["mcp-server-git"],
-                    "env": {"DEBUG": "1"},
-                    "timeout": 30.0
-                }
-            }
-        }
-
-    Args:
-        project_dir: Root directory of current project. Defaults to Path.cwd().
-
-    Returns:
-        Mapping of server names to MCPServerConfig.
     """
     candidates = [
         Path.home() / ".agentsx" / "mcp.json",
@@ -64,15 +45,28 @@ def load_mcp_configs(
             for name, s_cfg in servers.items():
                 if not isinstance(s_cfg, dict):
                     continue
-                command = s_cfg.get("command")
-                if not command or not isinstance(command, str):
+                command = str(s_cfg.get("command", "") or "")
+                url = str(s_cfg.get("url", "") or "")
+                if not command and not url:
                     continue
+
+                raw_transport = str(s_cfg.get("transport", "") or "").lower()
+                transport = raw_transport or (
+                    "http" if url and not command else "stdio"
+                )
+
                 args = s_cfg.get("args")
                 arg_list = [str(a) for a in args] if isinstance(args, list) else None
                 env = s_cfg.get("env")
                 env_dict = (
                     {str(k): str(v) for k, v in env.items()}
                     if isinstance(env, dict)
+                    else None
+                )
+                headers = s_cfg.get("headers")
+                headers_dict = (
+                    {str(k): str(v) for k, v in headers.items()}
+                    if isinstance(headers, dict)
                     else None
                 )
                 timeout = float(s_cfg.get("timeout", 30.0))
@@ -82,6 +76,9 @@ def load_mcp_configs(
                     args=arg_list,
                     env=env_dict,
                     timeout=timeout,
+                    transport=transport,
+                    url=url,
+                    headers=headers_dict,
                 )
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             logger.warning("Failed to load MCP config from %s: %s", config_path, exc)
@@ -95,12 +92,8 @@ async def register_mcp_servers(
 ) -> list[str]:
     """Connect to configured MCP servers and register their tools.
 
-    Args:
-        registry: The ToolRegistry to register discovered tools into.
-        configs: Dictionary mapping server names to MCPServerConfig.
-
-    Returns:
-        List of successfully connected server names.
+    Note: For lifecycle-managed registration with automatic disconnect on exit,
+    prefer :class:`agentsx.tools.builtin.mcp.manager.MCPManager`.
     """
     connected_servers: list[str] = []
 
@@ -147,6 +140,7 @@ async def register_mcp_servers(
                 len(tools),
             )
         except Exception as exc:  # noqa: BLE001
+            await client.disconnect()
             logger.warning(
                 "Failed to connect MCP server '%s': %s",
                 server_name,

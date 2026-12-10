@@ -52,6 +52,7 @@ class ModelResponseEvent:
     """Step number in the agent loop (1-based)."""
 
     usage: dict[str, int] | None = None
+    tool_calls: list[ToolCall] | None = None
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 

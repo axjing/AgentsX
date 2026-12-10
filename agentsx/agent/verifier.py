@@ -6,7 +6,10 @@ completing the task.
 """
 
 import ast
+import asyncio
 import json
+import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -123,3 +126,79 @@ class ProactiveQualityGate:
             return None
 
         return self.verify_file(path_val)
+
+
+def detect_project_verify_command(workspace: Path | None = None) -> str | None:
+    """Detect the default non-interactive test/verification command for a project."""
+    root = workspace or Path.cwd()
+    if (root / "pyproject.toml").is_file() or (root / "pytest.ini").is_file():
+        return "uv run pytest -q" if shutil.which("uv") else "pytest -q"
+    if (root / "package.json").is_file():
+        return "npm test"
+    if (root / "Cargo.toml").is_file():
+        return "cargo test"
+    if (root / "go.mod").is_file():
+        return "go test ./..."
+    return None
+
+
+_DIAGNOSTIC_LINE_RE = re.compile(
+    r"(?:^\s*FAILED\b|:\d+:(?:\d+:)?\s*(?:error|warning)|"
+    r"\berror TS\d+:|\b(?:SyntaxError|TypeError|AssertionError|NameError)\b)",
+    re.IGNORECASE,
+)
+
+
+def extract_diagnostic_summary(output: str, limit: int = 30) -> str:
+    """Extract high-signal file:line error/failure lines from tool output."""
+    lines = [ln.rstrip() for ln in output.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    matched = [ln for ln in lines if _DIAGNOSTIC_LINE_RE.search(ln)]
+    if matched:
+        clipped = matched[: max(1, limit)]
+        if len(matched) > len(clipped):
+            clipped.append(f"... (+{len(matched) - len(clipped)} more diagnostics)")
+        return "\n".join(clipped)
+    if len(output) > 1500:
+        return output[:400] + "\n...[truncated]...\n" + output[-1000:]
+    return output
+
+
+async def run_completion_verification(
+    workspace: Path | None = None,
+    command: str = "",
+    timeout: int = 60,
+) -> tuple[bool, str]:
+    """Run project verification suite asynchronously before declaring completion."""
+    root = workspace or Path.cwd()
+    cmd = command.strip() or (detect_project_verify_command(root) or "")
+    if not cmd:
+        return True, "No verification command detected."
+
+    proc = await asyncio.create_subprocess_shell(
+        cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=str(root),
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+            await proc.wait()
+        except ProcessLookupError:
+            pass
+        return False, f"Verification '{cmd}' timed out after {timeout}s."
+
+    raw_combined = (
+        stdout.decode(errors="replace") + "\n" + stderr.decode(errors="replace")
+    ).strip()
+    ok = proc.returncode == 0
+    combined = (
+        extract_diagnostic_summary(raw_combined)
+        if not ok
+        else (raw_combined[-1200:] if len(raw_combined) > 1200 else raw_combined)
+    )
+    return ok, f"[{cmd}] exit={proc.returncode}\n{combined}".strip()

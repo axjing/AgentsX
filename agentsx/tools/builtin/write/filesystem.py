@@ -1,8 +1,8 @@
 """Filesystem write and edit tools."""
 
 import difflib
-from pathlib import Path
 
+from agentsx.security.path_guard import resolve_workspace_path
 from agentsx.tools import tool
 
 
@@ -17,7 +17,7 @@ def tool_file_write(path: str, content: str) -> str:
     Returns:
         Confirmation message with byte count.
     """
-    filepath = Path(path)
+    filepath = resolve_workspace_path(path)
     filepath.parent.mkdir(parents=True, exist_ok=True)
     written = filepath.write_text(content, encoding="utf-8")
     return f"Wrote {written} bytes to {path}"
@@ -44,7 +44,7 @@ def tool_file_edit(
     Returns:
         Success message with unified diff hunk, or error message.
     """
-    filepath = Path(path)
+    filepath = resolve_workspace_path(path)
     if not filepath.exists():
         return f"Error: file not found: {path}"
     if not filepath.is_file():
@@ -93,3 +93,25 @@ def tool_file_edit(
     )
     diff_str = "".join(diff_lines).strip()
     return f"Edited {path} successfully:\n\n```diff\n{diff_str}\n```"
+
+
+@tool(description="Delete a file from the local filesystem.", toolset="write")
+def tool_file_delete(path: str) -> str:
+    """Delete a file at *path*.
+
+    Args:
+        path: Path to the file to remove.
+
+    Returns:
+        Confirmation message or error description.
+    """
+    filepath = resolve_workspace_path(path)
+    if not filepath.exists():
+        return f"Error: file not found: {path}"
+    if filepath.is_dir():
+        return f"Error: cannot delete directory with file_delete: {path}"
+    try:
+        filepath.unlink()
+    except OSError as exc:
+        return f"Error deleting {path}: {exc}"
+    return f"Deleted file: {path}"

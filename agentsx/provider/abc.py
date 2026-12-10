@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
+from agentsx.config import get_settings
 from agentsx.protocol.errors import ProviderError, RetryExhaustedError
 from agentsx.protocol.events import (
     RetryEvent,
@@ -99,8 +100,6 @@ class Provider(ABC):
             ``StreamEvent`` items from the provider stream, plus
             ``RetryEvent`` items when a retry/backoff occurs.
         """
-        from agentsx.config import get_settings
-
         settings = get_settings()
         max_retries = settings.provider_retry_count
         base_delay = settings.provider_retry_base_delay

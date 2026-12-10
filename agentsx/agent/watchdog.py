@@ -6,6 +6,7 @@ Inspired by dsh-superagent-prototype watchdog control loop.
 """
 
 import json
+from collections import deque
 from dataclasses import dataclass
 
 
@@ -49,6 +50,7 @@ class Watchdog:
         self._last_call_signature: tuple[str, str] | None = None
         self._identical_call_count: int = 0
         self._consecutive_error_count: int = 0
+        self._recent_signatures: deque[tuple[str, str]] = deque(maxlen=8)
 
     def record_tool_call(
         self,
@@ -72,6 +74,7 @@ class Watchdog:
             serialized_args = str(arguments)
 
         signature = (tool_name, serialized_args)
+        self._recent_signatures.append(signature)
 
         if signature == self._last_call_signature:
             self._identical_call_count += 1
@@ -142,6 +145,39 @@ class Watchdog:
                 circuit_broken=False,
             )
 
+        # Check alternating 2-cycle loop (A-B-A-B)
+        if len(self._recent_signatures) == 8:
+            seq = list(self._recent_signatures)
+            if (
+                seq[0] != seq[1]
+                and seq[0] == seq[2] == seq[4] == seq[6]
+                and seq[1] == seq[3] == seq[5] == seq[7]
+            ):
+                return WatchdogWarning(
+                    message=(
+                        "Detected persistent alternating tool call cycle without "
+                        "progress. Circuit breaker tripped: execution stopped."
+                    ),
+                    kind="circuit_breaker_alternating",
+                    tool_name=tool_name,
+                    count=4,
+                    circuit_broken=True,
+                )
+
+        if len(self._recent_signatures) >= 4:
+            tail = list(self._recent_signatures)[-4:]
+            if tail[0] != tail[1] and tail[0] == tail[2] and tail[1] == tail[3]:
+                return WatchdogWarning(
+                    message=(
+                        "Detected alternating tool call cycle (A-B-A-B). "
+                        "Re-evaluate your strategy before repeating."
+                    ),
+                    kind="alternating_loop",
+                    tool_name=tool_name,
+                    count=2,
+                    circuit_broken=False,
+                )
+
         return None
 
     def reset(self) -> None:
@@ -149,3 +185,4 @@ class Watchdog:
         self._last_call_signature = None
         self._identical_call_count = 0
         self._consecutive_error_count = 0
+        self._recent_signatures.clear()
