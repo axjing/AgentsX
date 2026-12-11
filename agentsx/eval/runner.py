@@ -14,8 +14,17 @@ from agentsx.eval.models import (
     ModelMatrixRow,
     RegressionCheckResult,
 )
+from agentsx.protocol.events import AgentEvent, ErrorEvent, ModelResponseEvent
 from agentsx.provider import Provider
 from agentsx.runtime import AgentRuntime, RuntimeConfig, coerce_agent_mode
+from agentsx.testing.assertions import (
+    AgentTraceAssertionError,
+    assert_max_cost_usd,
+    assert_max_steps,
+    assert_tool_called,
+    assert_tool_never_called,
+)
+from agentsx.testing.cassette import ReplayProvider, TrajectoryCassette
 
 
 def load_eval_suite(suite_path: Path) -> list[EvalCase]:
@@ -44,11 +53,16 @@ def load_eval_suite(suite_path: Path) -> list[EvalCase]:
                 forbidden_substrings=[
                     str(x) for x in (item.get("forbidden_substrings") or [])
                 ],
+                required_tools=[str(x) for x in (item.get("required_tools") or [])],
+                forbidden_tools=[str(x) for x in (item.get("forbidden_tools") or [])],
                 verify_command=str(item.get("verify_command", "")),
+                cassette=str(item.get("cassette", "")),
                 workspace=str(item.get("workspace", "")),
                 model_name=str(item.get("model_name", "")),
                 mode=str(item.get("mode", "safe")),
                 max_steps=int(item.get("max_steps", 8)),
+                max_steps_used=int(item.get("max_steps_used", 0)),
+                max_cost_usd=float(item.get("max_cost_usd", 0.0)),
                 timeout=float(item.get("timeout", 60.0)),
             )
         )
@@ -79,7 +93,16 @@ class EvalRunner:
             if case.workspace
             else self._default_workspace
         )
-        provider = self._provider_factory(case) if self._provider_factory else None
+        provider: Provider | None = (
+            self._provider_factory(case) if self._provider_factory else None
+        )
+        if provider is None and case.cassette:
+            cass_path = Path(case.cassette)
+            if not cass_path.is_absolute() and ws is not None:
+                cass_path = ws / cass_path
+            if cass_path.is_file():
+                provider = ReplayProvider(TrajectoryCassette.load(cass_path))
+
         cfg = RuntimeConfig(
             model_name=case.model_name or self._default_model,
             system_prompt=self._extra_system_prompt or None,
@@ -96,10 +119,24 @@ class EvalRunner:
         completion_tokens = 0
         cost_usd: float | None = None
         failure_reason = ""
+        events: list[AgentEvent] = []
+        resolved_model = case.model_name or self._default_model
 
         try:
             async with await AgentRuntime.create(cfg) as runtime:
-                output = await runtime.ask(case.prompt, timeout=case.timeout)
+                resolved_model = runtime.model_name
+                parts: list[str] = []
+                last_error: Exception | None = None
+                async for event in runtime.prompt(case.prompt, timeout=case.timeout):
+                    events.append(event)
+                    if isinstance(event, ModelResponseEvent) and not event.delta:
+                        if event.content:
+                            parts.append(event.content)
+                    elif isinstance(event, ErrorEvent):
+                        last_error = event.error
+                if not parts and last_error is not None:
+                    raise last_error
+                output = "\n".join(parts)
                 stats = runtime.harness.token_stats
                 prompt_tokens = stats.get("prompt_tokens", 0)
                 completion_tokens = stats.get("completion_tokens", 0)
@@ -117,6 +154,18 @@ class EvalRunner:
                 if forb in output:
                     failure_reason = f"matched forbidden text: {forb!r}"
                     break
+        if not failure_reason:
+            try:
+                for req_tool in case.required_tools:
+                    assert_tool_called(events, req_tool)
+                for forb_tool in case.forbidden_tools:
+                    assert_tool_never_called(events, forb_tool)
+                if case.max_steps_used > 0:
+                    assert_max_steps(events, case.max_steps_used)
+                if case.max_cost_usd > 0.0:
+                    assert_max_cost_usd(events, resolved_model, case.max_cost_usd)
+            except AgentTraceAssertionError as exc:
+                failure_reason = str(exc)
         if not failure_reason and case.verify_command:
             ok, report = await run_completion_verification(
                 workspace=ws,

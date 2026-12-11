@@ -1,0 +1,24 @@
+# Example GitHub Actions workflow for repositories shipping SKILL.md, mcp.json, or AGENTS.md.
+# Copy into your repository at .github/workflows/agentsx-gate.yml.
+name: AgentsX AI Gate
+
+on:
+  pull_request:
+    paths:
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - ".agents/**"
+      - ".claude/**"
+      - ".agentsx/**"
+      - "eval_suite.json"
+
+jobs:
+  agentsx-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - name: Run AgentsX Audit & Zero-Cost Cassette Gate
+        run: |
+          uvx agentsx gate . --markdown-out agentsx-gate.md
+          cat agentsx-gate.md >> "$GITHUB_STEP_SUMMARY"

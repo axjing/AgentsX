@@ -1,135 +1,122 @@
 # AgentsX
 
-A lightweight, strict-typed Python Agent Harness unifying an interactive terminal Copilot and an embeddable Python SDK — built around **reversible autonomy**, **local compound learning**, and **multi-model empirical evaluation**.
+**The Deterministic Replay, `pytest` Behavioral Testing, and Supply-Chain Security Harness for AI Agents** *(with an open-standards coding & automation runner built in).*
 
-## Why AgentsX
+Keep using Claude Code, Codex CLI, Cursor, or your own Python agents interactively — use **AgentsX** to **record trajectories once**, **replay at step K deterministically in `pytest` ($0 cost)**, **assert tool-call behavior & blast radius**, and **gate `SKILL.md` / `mcp.json` / `AGENTS.md` pull requests in CI**.
 
-- **Dual-Surface Parity (Python SDK + CLI)** -- Embed `agentsx.ask(..., response_model=MySchema)` or `AgentRuntime` directly in Python pipelines while sharing identical tools, policies, skills, MCP servers, and session storage with the CLI.
-- **Reversible Autonomy by Default** -- Interactive `agentsx chat` defaults to `--mode reversible`: edits inside the bound workspace capture automatic pre-mutation `SessionSnapshot`s and run without popups, read-only/verification shell commands auto-allow, risky operations show unified diff previews with `[y/a/n]`, and `/undo` rolls back file mutations cleanly without discarding chat history.
-- **Multi-Model Cost Governance & Evaluation** -- Supports 10 cataloged providers (`openai`, `anthropic`, `gemini`, `deepseek`, `qwen`, `groq`, `openrouter`, `ollama`, `vllm`, `sglang`), per-1M pricing estimation (`/cost`), `--max-budget` USD circuit breakers, Anthropic `cache_control` prompt caching, `planner_model` / `executor_model` routing, and side-by-side benchmarking via `agentsx eval --models ...`.
-- **Local-Only Compound Learning** -- Captures reverted `/undo` & `/revert` diffs locally (`.agentsx/corrections.jsonl`, `.agentsx/memory.md` with provenance & `/memory prune`), recalls solved past sessions via SQLite FTS5, and distills trajectories into `SKILL.md` / `.md` commands via `/distill` (pure deterministic by default, opt-in `--llm`, optional `--verify <suite.json>`, and always requiring explicit `[y/N]` user confirmation before writing locally).
-- **Open Standards Ecosystem** -- Compatible with `SKILL.md` Level-1/2/3 bundles across `.agentsx/`, `.agents/`, and `.claude/` (`agentsx skills install|remove`), `stdio` + HTTP/SSE MCP servers (`agentsx mcp add|remove`), plugin extensions (`ExtensionAPI`), cross-platform OS subprocess sandboxing (`--sandbox auto|strict`), and built-in Cron scheduling with webhook/OS notifications (`Feishu`, `DingTalk`, `WeCom`, `Slack`, `Discord`, generic JSON, `file://`, OS desktop alerts).
+## Why AgentsX Exists
 
-## Quick Start
+| Problem | Passive Observability (Langfuse / Phoenix) | Interactive Coding CLIs (Claude Code / Codex) | **AgentsX** |
+| :--- | :--- | :--- | :--- |
+| **Offline `$0` Deterministic Replay in `pytest`** | Passive post-hoc UI dashboards (requires server/DB) | None | **Native `RecordingProvider` / `ReplayProvider` + `pytest11` plugin** |
+| **Time-Travel Counterfactual Fork (`step >= K`)** | View trace only | Re-run from scratch | **`fork_at_step=K` swaps model/rules mid-trajectory** |
+| **Behavioral & Blast-Radius Assertions** | LLM-as-a-judge scores | Manual review | **`assert_tool_called`, `assert_max_cost_usd`, `assert_only_files_modified`** |
+| **`SKILL.md` / `mcp.json` Supply-Chain Gate** | None | Runs what you install | **AST + injection scanner (`agentsx audit`) + PR gate (`agentsx gate`)** |
+| **Reversible Execution Runner** | None | Codex OS sandbox / manual revert | **Built-in `reversible` snapshots, `/undo`, OS sandbox & Python SDK** |
 
-### Installation
+## 30-Second Quick Start
+
+### 1. Zero-Config AI Repo CI Gate (`audit` + offline `eval`)
 
 ```bash
 uv sync
-cp .env.example .env
-# Or run the interactive setup wizard:
-uv run agentsx init
+# Audit local SKILL.md, commands, .py skills, AGENTS.md, and mcp.json (supports table/json/sarif)
+uv run agentsx audit .
+
+# Run unified CI gate (Security Audit + Cassette/Eval regression -> PR Markdown report)
+uv run agentsx gate . --markdown-out agentsx-gate.md
 ```
 
-Optional SDK extras:
+Copy [.github/workflows/agentsx-gate-template.yml](.github/workflows/agentsx-gate-template.yml) into any repo using `AGENTS.md`, `SKILL.md`, or `mcp.json`.
+
+### 2. VCR Recording, `$0` Offline Replay & Step-`K` Counterfactual Fork
 
 ```bash
-uv sync --extra openai
-uv sync --extra anthropic
+# Record a live tool-calling trajectory (auto-redacts API keys/tokens)
+uv run agentsx record "Fix failing tests in app.py" --cassette .agentsx/cassettes/fix_app.json
+
+# Replay deterministically offline ($0) or fork from step 3 with a cheaper model
+uv run agentsx replay .agentsx/cassettes/fix_app.json --fork-at 3 --model deepseek-chat
 ```
 
-### CLI Usage
-
-```bash
-# Inspect environment, shell, sandbox, skills, and MCP readiness
-uv run agentsx doctor
-
-# Interactive chat (defaults to --mode reversible)
-uv run agentsx chat --workspace .
-uv run agentsx chat --continue --auto-verify --sandbox auto --max-budget 1.0
-
-# Non-interactive single run & Unix piping
-uv run agentsx run "Summarize README.md" --quiet
-git diff | uv run agentsx run "Review these changes for bugs" --workspace .
-
-# Side-by-side multi-model regression benchmark
-uv run agentsx eval suite.json --models gpt-4o-mini,deepseek-chat,qwen-plus --fail-on-error
-
-# Manage AgentSkills, MCP servers, and scheduled jobs
-uv run agentsx skills install https://github.com/org/skill-repo --scope project
-uv run agentsx mcp add sqlite uvx --arg mcp-server-sqlite
-uv run agentsx schedule add -n nightly -p "Run pytest" -c "0 2 * * *" --notify-os
-uv run agentsx schedule daemon
-```
-
-### Python SDK
+### 3. `pytest` First-Class Agent Testing (`pytest11` plugin)
 
 ```python
-import asyncio
+import pytest
+from agentsx import Agent
+from agentsx.testing import (
+    assert_max_cost_usd,
+    assert_only_files_modified,
+    assert_tool_called,
+    assert_tool_never_called,
+)
+
+
+@pytest.mark.asyncio
+async def test_refactor_auth_safe(agent_cassette, tmp_path):
+    # Replays .agentsx/cassettes/<test>.json for $0 in CI (use --agentsx-record=once to record)
+    provider = agent_cassette()
+    async with Agent(provider=provider, workspace=tmp_path, mode="reversible") as agent:
+        events = [ev async for ev in agent.run("Update src/auth.py token TTL")]
+
+    assert_tool_called(events, "tool_file_edit", min_calls=1)
+    assert_tool_never_called(events, "tool_bash", arg_pattern="*rm -rf*")
+    assert_max_cost_usd(events, "gpt-4o-mini", max_usd=0.05)
+```
+
+### 4. Multi-Model Benchmarking & Built-in Open-Standards Runner
+
+```bash
+# Side-by-side multi-model matrix (pass rate, latency, tokens, USD cost)
+uv run agentsx eval eval_suite.json --models gpt-4o-mini,deepseek-chat,qwen-plus --fail-on-error
+
+# Built-in interactive & CLI runner (defaults to snapshot-protected --mode reversible)
+uv run agentsx init
+uv run agentsx chat --workspace . --auto-verify --sandbox auto --max-budget 1.0
+uv run agentsx doctor
+```
+
+Python SDK structured output:
+
+```python
 from pydantic import BaseModel
-from agentsx import Agent, ask
+from agentsx import ask
 
 
-class ReviewResult(BaseModel):
-    summary: str
+class AuditSummary(BaseModel):
     risk_level: str
+    recommendation: str
 
 
-async def main() -> None:
-    # One-shot structured output with schema injection and validation retries
-    review = await ask(
-        "Review agentsx/runtime.py architecture in 2 sentences.",
-        model_name="gpt-4o-mini",
-        workspace=".",
-        response_model=ReviewResult,
-    )
-    print(review.summary, review.risk_level)
-
-    # Stateful multi-turn session with reversible edits
-    async with Agent(model_name="gpt-4o", workspace=".", mode="reversible") as agent:
-        print(await agent.ask("Create a hello.py utility and test it."))
-
-
-asyncio.run(main())
+res = await ask(
+    "Review auth flow",
+    model_name="gpt-4o-mini",
+    workspace=".",
+    response_model=AuditSummary,
+)
 ```
 
 ## Architecture
 
 ```
 agentsx/
-├── __init__.py           # High-level exports (Agent, ask, AgentRuntime, ToolRegistry, ...)
-├── runtime.py            # AgentRuntime & RuntimeConfig (ContextVar session isolation)
-├── config.py             # Pydantic Settings (AGENTSX_* environment variables)
-├── protocol/             # Messages, ToolCall/ToolResult, AgentEvent, errors
-├── context/              # CJK-aware compaction, summarizer, TaskPlan, Trajectory
-├── provider/             # Catalog (catalog.toml + pricing), Transport, OpenAI/Anthropic/Generic
-├── agent/                # run_agent_loop, AgentHarness, Agent SDK, SubAgentRuntime,
-│                         # AutonomousCrystallizer, SkillDistiller/CorrectionLearner, Verifier
-├── tools/                # @tool(), ToolRegistry (schema coercion & lazy toolsets)
-│   └── builtin/          # read (incl. tool_repo_outline), write, exec (pwsh/bash + ProcessManager),
-│                         # web, mcp (stdio + HTTP/SSE), orchestration (skills/plan/memory/schedule/subagent)
-├── security/             # ExecutionPolicy (safe/reversible/interactive/auto), SavedRulesStore,
-│                         # PathGuard, CommandGuard, OS SandboxBackend, ResourceLimits
-├── extensions/           # ExtensionAPI lifecycle hooks, interceptors, tool/command registration
-├── discovery/            # Multi-path SKILL.md & .md command discovery (.agentsx/.agents/.claude)
-├── scheduler/            # Cross-platform Cron parser, JSON store, async daemon, Notifier
-├── session/              # Append-only JSONL store, SQLite + FTS5 search, SessionSnapshot rollback
-├── eval/                 # EvalRunner, multi-model matrix & candidate regression gate
-├── workspace/            # WorkspaceManager, GitWatcher, WorktreeSession, FileTreeIndex
-└── cli/                  # Typer CLI, interactive REPL (/undo, /cost, /distill, @file completion), wizard
+├── testing/              # TrajectoryCassette (record/redact/replay/fork), pytest11 plugin, assertions
+├── eval/                 # EvalRunner, multi-model matrix, Cassette offline suites, candidate gate
+├── security/             # SecurityAuditor (AST + injection/exfil + SARIF), ExecutionPolicy,
+│                         # PathGuard, CommandGuard, OS SandboxBackend (bwrap/sandbox-exec/env)
+├── runtime.py & agent/   # AgentRuntime (ContextVar isolation), run_agent_loop, Agent SDK,
+│                         # SubAgentRuntime, Crystallizer, SkillDistiller & CorrectionLearner
+├── provider/             # 10-provider TOML catalog + pricing, prompt caching, OpenAI/Anthropic/Generic
+├── tools/                # @tool() schema coercion, lazy toolsets, AST tool_repo_outline, MCP, web, shell
+├── discovery/            # Cross-compatible SKILL.md & .md command discovery (.agentsx/.agents/.claude)
+├── scheduler/            # Built-in Cron parser, JSON store, async daemon, webhook/OS Notifier
+├── session/              # Append-only JSONL, SQLite FTS5 experience search, SessionSnapshot rollback
+└── cli/                  # Typer CLI: audit, gate, record, replay, eval, chat, run, doctor, init, ...
 ```
 
-## Security Model
+## Contributing & License
 
-1. **ExecutionPolicy (`reversible` / `safe` / `interactive` / `auto`)**: Three-tier tool gating (`ALLOW` / `PROMPT` / `FORBIDDEN`), persistent `[a] always` saved rules, and automatic `SessionSnapshot` rollback via `/undo`.
-2. **PathGuard & CommandGuard**: Workspace confinement (`resolve_workspace_path`), symlink/junction traversal checks, and shell injection detection.
-3. **OS Sandbox Adapter (`AGENTSX_SANDBOX_MODE` / `--sandbox`)**: Wraps shell execution with `bwrap` (Linux), `sandbox-exec` SBPL profiles (macOS), or confined workspace environments (`env-confined` on Windows), failing closed under `strict` when kernel isolation is unavailable.
-4. **Local Privacy & Confirmation Gate**: Trajectory distillation and diff learning write strictly to local `.agentsx/` / `~/.agentsx/` paths and require explicit `[y/N]` confirmation before saving candidate skills or commands.
-
-## Selected Environment Variables
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `AGENTSX_MODEL_NAME` | `gpt-4o` | Default LLM model ID |
-| `AGENTSX_API_KEY` | `""` | Default OpenAI-compatible API key |
-| `AGENTSX_OPENAI_API_KEY` / `AGENTSX_ANTHROPIC_API_KEY` | `""` | Provider-specific API keys (plus Gemini, DeepSeek, Groq, Qwen, OpenRouter) |
-| `AGENTSX_SHELL` | `""` | Shell override (`pwsh`, `powershell`, `cmd`, `bash`) |
-| `AGENTSX_SANDBOX_MODE` | `"off"` | OS subprocess sandbox mode (`off`, `auto`, `strict`) |
-| `AGENTSX_POLICY_DEFAULT` | `"prompt"` | Fallback security decision (`allow`, `prompt`, `forbidden`) |
-| `AGENTSX_MAX_STEPS` | `25` | Max ReAct iterations per turn |
-| `AGENTSX_COMPACT_MAX_TOKENS` | `80000` | Token budget before automatic context compaction |
-
-## Development & Validation
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for 10-minute contribution tracks (adding provider pricing in TOML, contributing `SecurityAuditor` rules, or adding trace assertions).
 
 ```bash
 uv sync --extra dev
@@ -139,6 +126,4 @@ uv run mypy agentsx/ tests/ --strict
 uv run python -m pytest -v
 ```
 
-## License
-
-Apache 2.0
+Licensed under **Apache License 2.0** ([LICENSE](LICENSE)).

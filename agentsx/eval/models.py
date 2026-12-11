@@ -11,11 +11,16 @@ class EvalCase:
     prompt: str
     expected_substrings: list[str] = field(default_factory=list)
     forbidden_substrings: list[str] = field(default_factory=list)
+    required_tools: list[str] = field(default_factory=list)
+    forbidden_tools: list[str] = field(default_factory=list)
     verify_command: str = ""
+    cassette: str = ""
     workspace: str = ""
     model_name: str = ""
     mode: str = "safe"
     max_steps: int = 8
+    max_steps_used: int = 0
+    max_cost_usd: float = 0.0
     timeout: float = 60.0
 
 

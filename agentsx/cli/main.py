@@ -59,9 +59,15 @@ from agentsx.provider import create_provider
 from agentsx.runtime import AgentMode, AgentRuntime, RuntimeConfig, coerce_agent_mode
 from agentsx.scheduler import ScheduleStore
 from agentsx.scheduler.runner import SchedulerRunner
+from agentsx.security.auditor import SecurityAuditor
 from agentsx.security.sandbox import detect_sandbox_backend
 from agentsx.security.saved_rules import SavedRulesStore
 from agentsx.session import create_session_store
+from agentsx.testing.cassette import (
+    RecordingProvider,
+    ReplayProvider,
+    TrajectoryCassette,
+)
 from agentsx.tools import ToolRegistry
 from agentsx.tools.builtin.exec.shell import resolve_shell
 from agentsx.tools.builtin.mcp import MCPManager, load_mcp_configs
@@ -1077,12 +1083,35 @@ def _resolve_install_root(scope: str, workspace: str) -> Path:
     return base / ".agentsx"
 
 
+def _check_skill_install_safety(target: Path, *, force: bool) -> None:
+    """Audit candidate skill path before copying into local .agentsx/skills."""
+    if force:
+        return
+    report = SecurityAuditor().audit_path(target, include_all_python=True)
+    if not report.passed():
+        console.print(
+            "[red]Security audit blocked installation due to high-risk "
+            "patterns (use --force to override):[/red]"
+        )
+        for finding in report.findings:
+            console.print(
+                f"  - [{finding.severity.value}] {finding.rule_id} "
+                f"{finding.file_path}:{finding.line} — {finding.message}"
+            )
+        raise typer.Exit(code=1)
+
+
 @skills_app.command("install")
 def skills_install(
     source: str = typer.Argument(..., help="Local folder/file or git repository URL"),
     name: str = typer.Option("", "--name", "-n", help="Target skill name override"),
     scope: str = typer.Option("project", "--scope", help="project or global"),
     workspace: str = typer.Option("", "--workspace", "-w"),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Install even if SecurityAuditor detects high-risk patterns",
+    ),
 ) -> None:
     """Install a SKILL.md bundle or Python skill from local path or git URL."""
     dest_base = _resolve_install_root(scope, workspace) / "skills"
@@ -1112,6 +1141,7 @@ def skills_install(
                     console.print("[red]No SKILL.md found in repository.[/red]")
                     raise typer.Exit(code=1)
                 src_dir = candidates[0].parent
+            _check_skill_install_safety(src_dir, force=force)
             target_name = name.strip() or (
                 src_dir.name
                 if src_dir != repo_dir
@@ -1132,6 +1162,8 @@ def skills_install(
     if not src_path.exists():
         console.print(f"[red]Source path not found: {source}[/red]")
         raise typer.Exit(code=1)
+
+    _check_skill_install_safety(src_path, force=force)
 
     if src_path.is_dir():
         target_name = name.strip() or src_path.name
@@ -1447,6 +1479,11 @@ def eval_suite_cmd(
         "--fail-on-error",
         help="Exit non-zero if any eval case fails",
     ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Output machine-readable JSON evaluation report",
+    ),
 ) -> None:
     """Run an offline/regression agent evaluation suite and print metrics."""
     if not suite_file.is_file():
@@ -1464,6 +1501,16 @@ def eval_suite_cmd(
     model_list = [m.strip() for m in models.split(",") if m.strip()]
     if model_list:
         matrix = asyncio.run(eval_runner.run_matrix(cases, model_list))
+        any_failed = any(
+            r.report.passed_cases < r.report.total_cases for r in matrix.rows
+        )
+        if json_output:
+            print(  # noqa: T201
+                json.dumps(dataclasses.asdict(matrix), indent=2, ensure_ascii=False)
+            )
+            if fail_on_error and any_failed:
+                raise typer.Exit(code=1)
+            return
         m_table = Table(title="AgentsX Multi-Model Evaluation Matrix")
         m_table.add_column("Model", style="cyan")
         m_table.add_column("Pass Rate", justify="right")
@@ -1471,10 +1518,7 @@ def eval_suite_cmd(
         m_table.add_column("Tokens", justify="right")
         m_table.add_column("Cost ($)", justify="right")
         m_table.add_column("Best")
-        any_failed = False
         for row in matrix.rows:
-            if row.report.passed_cases < row.report.total_cases:
-                any_failed = True
             best_mark = (
                 "[green]★[/green]" if row.model_name == matrix.best_model else ""
             )
@@ -1495,6 +1539,13 @@ def eval_suite_cmd(
         return
 
     report = asyncio.run(eval_runner.run_suite(cases))
+    if json_output:
+        print(  # noqa: T201
+            json.dumps(dataclasses.asdict(report), indent=2, ensure_ascii=False)
+        )
+        if fail_on_error and report.passed_cases < report.total_cases:
+            raise typer.Exit(code=1)
+        return
 
     table = Table(title="AgentsX Evaluation Report")
     table.add_column("Case", style="cyan")
@@ -1517,4 +1568,286 @@ def eval_suite_cmd(
         f"tokens={report.total_tokens}, cost=${report.total_cost_usd:.4f}"
     )
     if fail_on_error and report.passed_cases < report.total_cases:
+        raise typer.Exit(code=1)
+
+
+@app.command("audit")
+def audit_cmd(
+    target: str = typer.Argument(".", help="Skill/MCP file or workspace root"),
+    strict: bool = typer.Option(
+        False,
+        "--strict",
+        help="Fail on medium-severity findings in addition to high-severity",
+    ),
+    fmt: str = typer.Option(
+        "table",
+        "--format",
+        "-f",
+        help="Output format: table, json, or sarif",
+    ),
+    out: str = typer.Option(
+        "",
+        "--out",
+        "-o",
+        help="Optional output file path for report",
+    ),
+) -> None:
+    """Audit SKILL.md, commands, .py skills, AGENTS.md, and mcp.json."""
+    report = SecurityAuditor().audit_path(Path(target))
+    norm_fmt = fmt.strip().lower()
+    if norm_fmt == "json":
+        rendered = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+        if out:
+            Path(out).write_text(rendered + "\n", encoding="utf-8")
+        else:
+            print(rendered)  # noqa: T201
+    elif norm_fmt == "sarif":
+        rendered = json.dumps(report.to_sarif(), indent=2, ensure_ascii=False)
+        if out:
+            Path(out).write_text(rendered + "\n", encoding="utf-8")
+        else:
+            print(rendered)  # noqa: T201
+    else:
+        if out:
+            Path(out).write_text(report.to_markdown() + "\n", encoding="utf-8")
+        if not report.findings:
+            console.print(
+                f"[green]Audit clean:[/green] scanned {report.scanned_files} file(s), "
+                "0 findings."
+            )
+        else:
+            table = Table(title=f"AgentsX Security Audit ({report.target})")
+            table.add_column("Severity")
+            table.add_column("Rule", style="cyan")
+            table.add_column("Location")
+            table.add_column("Message")
+            for f in report.findings:
+                sev = f.severity.value.upper()
+                style = "red" if f.severity.value == "high" else "yellow"
+                table.add_row(
+                    f"[{style}]{sev}[/{style}]",
+                    f.rule_id,
+                    f"{f.file_path}:{f.line}",
+                    f.message,
+                )
+            console.print(table)
+
+    if not report.passed(strict=strict):
+        raise typer.Exit(code=1)
+
+
+@app.command("record")
+def record_cmd(
+    prompt: str = typer.Argument(..., help="Prompt to execute and record"),
+    cassette: str = typer.Option(
+        ".agentsx/cassettes/latest.json",
+        "--cassette",
+        "-c",
+        help="Destination JSON cassette path",
+    ),
+    model: str = typer.Option("", "--model", "-m"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+    mode: str = typer.Option("reversible", "--mode"),
+    max_steps: int = typer.Option(0, "--max-steps"),
+) -> None:
+    """Execute a live run and record steps into a redacted TrajectoryCassette."""
+    settings = get_settings()
+    resolved_model = model or settings.model_name
+    ws = Path(workspace).resolve() if workspace else Path.cwd()
+    cass_path = Path(cassette)
+    if not cass_path.is_absolute():
+        cass_path = ws / cass_path
+
+    async def _run_record() -> str:
+        live = create_provider(model_name=resolved_model)
+        rec_provider = RecordingProvider(live, save_path=cass_path)
+        cfg = RuntimeConfig(
+            model_name=resolved_model,
+            workspace=ws,
+            mode=coerce_agent_mode(mode),
+            max_steps=max_steps or settings.max_steps,
+            enable_mcp=False,
+            provider=rec_provider,
+        )
+        async with await AgentRuntime.create(cfg) as runtime:
+            return await runtime.ask(prompt)
+
+    output = asyncio.run(_run_record())
+    console.print(output)
+    console.print(f"[dim]Recorded cassette saved to {cass_path}[/dim]")
+
+
+@app.command("replay")
+def replay_cmd(
+    cassette_file: str = typer.Argument(..., help="Path to saved cassette JSON"),
+    prompt: str = typer.Option(
+        "Replay recorded session",
+        "--prompt",
+        "-p",
+        help="Prompt string for execution loop",
+    ),
+    fork_at: int = typer.Option(
+        0,
+        "--fork-at",
+        help="Step number (>=1) to fork into live --model execution",
+    ),
+    model: str = typer.Option("", "--model", "-m", help="Fork target model"),
+    workspace: str = typer.Option("", "--workspace", "-w"),
+    mode: str = typer.Option("reversible", "--mode"),
+    strict: bool = typer.Option(
+        False,
+        "--strict",
+        help="Verify request prompt digests match recorded steps",
+    ),
+) -> None:
+    """Replay a recorded TrajectoryCassette offline or fork at step K."""
+    c_path = Path(cassette_file)
+    if not c_path.is_file():
+        console.print(f"[red]Cassette file not found: {cassette_file}[/red]")
+        raise typer.Exit(code=1)
+
+    cassette = TrajectoryCassette.load(c_path)
+    ws = Path(workspace).resolve() if workspace else Path.cwd()
+    fork_provider = (
+        create_provider(model_name=model or cassette.model_id) if fork_at > 0 else None
+    )
+
+    async def _run_replay() -> str:
+        provider = ReplayProvider(
+            cassette,
+            strict=strict,
+            fork_at_step=fork_at,
+            fork_provider=fork_provider,
+        )
+        cfg = RuntimeConfig(
+            model_name=model or cassette.model_id,
+            workspace=ws,
+            mode=coerce_agent_mode(mode),
+            enable_mcp=False,
+            provider=provider,
+        )
+        async with await AgentRuntime.create(cfg) as runtime:
+            return await runtime.ask(prompt)
+
+    console.print(asyncio.run(_run_replay()))
+
+
+@app.command("gate")
+def gate_cmd(
+    workspace: str = typer.Argument(".", help="Repository workspace root"),
+    suite: str = typer.Option(
+        "",
+        "--suite",
+        "-s",
+        help="Optional eval suite JSON/JSONL file",
+    ),
+    models: str = typer.Option(
+        "",
+        "--models",
+        help="Optional comma-separated models for matrix verification",
+    ),
+    strict: bool = typer.Option(
+        False,
+        "--strict",
+        help="Fail audit on medium-severity findings as well as high",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print JSON gate report"),
+    markdown_out: str = typer.Option(
+        "",
+        "--markdown-out",
+        help="Write PR-ready Markdown summary to file",
+    ),
+) -> None:
+    """Run unified AI-repo CI gate: skill/MCP audit + replay regression eval."""
+    ws = Path(workspace).resolve()
+    audit_report = SecurityAuditor().audit_path(ws)
+    audit_ok = audit_report.passed(strict=strict)
+
+    suite_files: list[Path] = []
+    if suite:
+        p = Path(suite)
+        suite_files.append(p if p.is_absolute() else ws / p)
+    else:
+        default_suite = ws / "eval_suite.json"
+        if default_suite.is_file():
+            suite_files.append(default_suite)
+        eval_dir = ws / ".agentsx" / "eval"
+        if eval_dir.is_dir():
+            suite_files.extend(sorted(eval_dir.glob("*.json")))
+            suite_files.extend(sorted(eval_dir.glob("*.jsonl")))
+
+    eval_cases = []
+    for sf in suite_files:
+        if sf.is_file():
+            eval_cases.extend(load_eval_suite(sf))
+
+    eval_report = None
+    matrix_report = None
+    eval_ok = True
+    if eval_cases:
+        eval_runner = EvalRunner(default_workspace=ws)
+        model_list = [m.strip() for m in models.split(",") if m.strip()]
+        if model_list:
+            matrix_report = asyncio.run(eval_runner.run_matrix(eval_cases, model_list))
+            eval_ok = all(
+                r.report.passed_cases == r.report.total_cases
+                for r in matrix_report.rows
+            )
+        else:
+            eval_report = asyncio.run(eval_runner.run_suite(eval_cases))
+            eval_ok = eval_report.passed_cases == eval_report.total_cases
+
+    overall_ok = audit_ok and eval_ok
+    md_parts = [
+        f"## AgentsX CI Gate: {'PASSED' if overall_ok else 'FAILED'}",
+        "",
+        audit_report.to_markdown(),
+    ]
+    if eval_report is not None:
+        md_parts.extend(
+            [
+                "",
+                "### Eval Regression Summary",
+                f"- Cases: {eval_report.passed_cases}/{eval_report.total_cases} "
+                f"({eval_report.pass_rate * 100:.1f}%)",
+                f"- Tokens: {eval_report.total_tokens}, "
+                f"Cost: ${eval_report.total_cost_usd:.4f}",
+            ]
+        )
+    elif matrix_report is not None:
+        md_parts.extend(
+            [
+                "",
+                "### Multi-Model Matrix",
+                *[
+                    f"- `{r.model_name}`: "
+                    f"{r.report.passed_cases}/{r.report.total_cases} "
+                    f"(${r.report.total_cost_usd:.4f})"
+                    for r in matrix_report.rows
+                ],
+            ]
+        )
+    markdown_text = "\n".join(md_parts) + "\n"
+    if markdown_out:
+        out_path = Path(markdown_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(markdown_text, encoding="utf-8")
+
+    payload: dict[str, Any] = {
+        "passed": overall_ok,
+        "audit": audit_report.to_dict(),
+        "eval": (
+            dataclasses.asdict(eval_report)
+            if eval_report is not None
+            else (
+                dataclasses.asdict(matrix_report) if matrix_report is not None else None
+            )
+        ),
+    }
+    if json_output:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))  # noqa: T201
+    else:
+        console.print(markdown_text)
+
+    if not overall_ok:
         raise typer.Exit(code=1)
