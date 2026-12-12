@@ -1,6 +1,6 @@
 # AgentsX Harness Design — 多项目对比分析报告
 
-**日期**: 2026-07-24  
+**状态**: 参考基线（已补充 Wave 5/6 VCR 回放测试与安全审计门禁体系）  
 **范围**: Pi、Tau、Hermes-Agent、OpenCode 与 AgentsX 五个项目的 Harness 工程设计对比
 
 ---

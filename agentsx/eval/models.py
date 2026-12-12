@@ -15,6 +15,7 @@ class EvalCase:
     forbidden_tools: list[str] = field(default_factory=list)
     verify_command: str = ""
     cassette: str = ""
+    stub_tools: bool = False
     workspace: str = ""
     model_name: str = ""
     mode: str = "safe"

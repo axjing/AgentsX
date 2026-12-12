@@ -1,6 +1,6 @@
 # AgentsX 架构与技术方案
 
-**适用范围**: 代码层架构解析（2026-07-31 快照）
+**适用范围**: AgentsX Harness & Runner 核心架构说明（VCR 回放测试、安全审计门禁、ReAct Runner）
 **配套文档**: [官方教程](tutorial.md)（面向使用）、[多项目对比分析](harness-comparative-analysis.md)（设计溯源）
 
 ---
@@ -10,7 +10,7 @@
 AgentsX 是一个轻量级 AI Agent 运行时框架（Agent Harness），以 **ReAct 循环**（Think → Act → Observe → Repeat）为核心，在 Python 3.10+ 上实现，强调：干净、高效、可扩展、高可用。
 
 - **纯异步**：所有 I/O 均为 `async def`，CLI 使用 `asyncio.run()`。
-- **零 Provider Sgit DK 依赖**：通过 httpx 直接调用 HTTP 流式接口，Provider 官方 SDK 为可选 extras。
+- **零 Provider SDK 依赖**：通过 httpx 直接调用 HTTP 流式接口，Provider 官方 SDK 为可选 extras。
 - **数据驱动配置**：Provider 定义存于 TOML catalog 而非代码；全部配置走 `AGENTSX_*` 环境变量。
 
 ---

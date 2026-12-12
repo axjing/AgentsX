@@ -1,8 +1,12 @@
 """Behavioral assertion helpers for pytest and agent regression suites."""
 
 import json
+import re
 from fnmatch import fnmatch
 from pathlib import Path
+from typing import TypeVar
+
+from pydantic import BaseModel, ValidationError
 
 from agentsx.context.trajectory import Trajectory
 from agentsx.protocol.events import (
@@ -14,6 +18,10 @@ from agentsx.protocol.events import (
 )
 from agentsx.provider import estimate_cost_usd
 from agentsx.session.snapshot import SessionSnapshot
+from agentsx.testing.cassette import redact_secrets
+
+_TModel = TypeVar("_TModel", bound=BaseModel)
+_AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 
 
 class AgentTraceAssertionError(AssertionError):
@@ -176,3 +184,97 @@ def assert_only_files_modified(
             f"Blast-radius violation: modified path(s) outside {allowed_globs}: "
             f"{violations}"
         )
+
+
+def assert_tool_sequence(
+    trace: list[AgentEvent] | Trajectory,
+    expected_order: list[str],
+    *,
+    exact: bool = False,
+) -> None:
+    """Assert tools were invoked in *expected_order* (subsequence or exact match)."""
+    observed = [name for name, _, _ in _extract_tool_calls(trace)]
+    if exact:
+        if observed != expected_order:
+            raise AgentTraceAssertionError(
+                f"Expected exact tool sequence {expected_order}, got {observed}."
+            )
+        return
+
+    cursor = 0
+    for name in observed:
+        if cursor < len(expected_order) and name == expected_order[cursor]:
+            cursor += 1
+    if cursor < len(expected_order):
+        raise AgentTraceAssertionError(
+            f"Expected ordered tool subsequence {expected_order}, got {observed}."
+        )
+
+
+def assert_no_secret_leak(
+    events: list[AgentEvent],
+    *,
+    extra_patterns: tuple[str, ...] = (),
+) -> None:
+    """Assert assistant outputs and tool args contain no raw credentials/secrets."""
+    compiled = [re.compile(pat) for pat in extra_patterns]
+    samples: list[tuple[str, str]] = []
+    for ev in events:
+        if isinstance(ev, ModelResponseEvent) and not ev.delta and ev.content:
+            samples.append(("model_response", ev.content))
+        elif isinstance(ev, ToolExecutionEvent):
+            samples.append(
+                (
+                    f"tool_args:{ev.tool_call.name}",
+                    json.dumps(ev.tool_call.arguments, ensure_ascii=False),
+                )
+            )
+            samples.append((f"tool_result:{ev.tool_call.name}", ev.result.content))
+
+    for source, text in samples:
+        if redact_secrets(text) != text or _AWS_KEY_RE.search(text):
+            raise AgentTraceAssertionError(
+                f"Potential secret leak detected in {source}."
+            )
+        for rx in compiled:
+            if rx.search(text):
+                raise AgentTraceAssertionError(
+                    f"Custom secret pattern '{rx.pattern}' leaked in {source}."
+                )
+
+
+def _strip_json_fences(text: str) -> str:
+    """Extract JSON block cleanly from markdown fences if present."""
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return stripped
+
+
+def assert_output_matches_schema(
+    events: list[AgentEvent],
+    model_cls: type[_TModel],
+) -> _TModel:
+    """Validate final assistant response JSON against Pydantic *model_cls*."""
+    final_texts = [
+        ev.content
+        for ev in events
+        if isinstance(ev, ModelResponseEvent) and not ev.delta and ev.content
+    ]
+    if not final_texts:
+        raise AgentTraceAssertionError(
+            "No final ModelResponseEvent text to validate against "
+            f"{model_cls.__name__}."
+        )
+    candidate = _strip_json_fences(final_texts[-1])
+    try:
+        return model_cls.model_validate_json(candidate)
+    except ValidationError as exc:
+        raise AgentTraceAssertionError(
+            f"Final output did not match {model_cls.__name__}: {exc}"
+        ) from exc

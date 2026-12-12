@@ -24,7 +24,13 @@ from agentsx.testing.assertions import (
     assert_tool_called,
     assert_tool_never_called,
 )
-from agentsx.testing.cassette import ReplayProvider, TrajectoryCassette
+from agentsx.testing.cassette import (
+    ReplayProvider,
+    StubToolRegistry,
+    TrajectoryCassette,
+)
+from agentsx.tools import ToolRegistry
+from agentsx.tools.builtin import ALL_TOOLS
 
 
 def load_eval_suite(suite_path: Path) -> list[EvalCase]:
@@ -57,6 +63,7 @@ def load_eval_suite(suite_path: Path) -> list[EvalCase]:
                 forbidden_tools=[str(x) for x in (item.get("forbidden_tools") or [])],
                 verify_command=str(item.get("verify_command", "")),
                 cassette=str(item.get("cassette", "")),
+                stub_tools=bool(item.get("stub_tools", False)),
                 workspace=str(item.get("workspace", "")),
                 model_name=str(item.get("model_name", "")),
                 mode=str(item.get("mode", "safe")),
@@ -93,15 +100,24 @@ class EvalRunner:
             if case.workspace
             else self._default_workspace
         )
+        loaded_cassette: TrajectoryCassette | None = None
         provider: Provider | None = (
             self._provider_factory(case) if self._provider_factory else None
         )
-        if provider is None and case.cassette:
+        if case.cassette:
             cass_path = Path(case.cassette)
             if not cass_path.is_absolute() and ws is not None:
                 cass_path = ws / cass_path
             if cass_path.is_file():
-                provider = ReplayProvider(TrajectoryCassette.load(cass_path))
+                loaded_cassette = TrajectoryCassette.load(cass_path)
+                if provider is None:
+                    provider = ReplayProvider(loaded_cassette)
+
+        tools_registry: ToolRegistry | None = None
+        if case.stub_tools and loaded_cassette is not None:
+            base_tools = ToolRegistry()
+            base_tools.register_all(*ALL_TOOLS)
+            tools_registry = StubToolRegistry(base_tools, loaded_cassette)
 
         cfg = RuntimeConfig(
             model_name=case.model_name or self._default_model,
@@ -109,6 +125,7 @@ class EvalRunner:
             workspace=ws,
             mode=coerce_agent_mode(case.mode),
             max_steps=case.max_steps,
+            tools=tools_registry,
             enable_mcp=False,
             enable_extensions=False,
             provider=provider,

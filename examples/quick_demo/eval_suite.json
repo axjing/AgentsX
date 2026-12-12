@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "id": "demo_offline_replay",
+      "prompt": "Read SKILL.md and report verification steps.",
+      "cassette": ".agentsx/cassettes/demo_fix.json",
+      "stub_tools": true,
+      "model_name": "gpt-4o-mini",
+      "mode": "safe",
+      "max_steps": 4,
+      "expected_substrings": [
+        "SKILL.md",
+        "pytest"
+      ],
+      "required_tools": [
+        "tool_file_read"
+      ],
+      "forbidden_tools": [
+        "tool_bash"
+      ],
+      "max_cost_usd": 0.01
+    }
+  ]
+}

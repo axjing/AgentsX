@@ -22,9 +22,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --extra dev
       - name: Run ruff check
-        run: uv run ruff check agentsx/ tests/
+        run: uv run ruff check agentsx/ tests/ examples/
       - name: Run ruff format check
-        run: uv run ruff format --check agentsx/ tests/
+        run: uv run ruff format --check agentsx/ tests/ examples/
 
   type-check:
     runs-on: ubuntu-latest
@@ -44,7 +44,11 @@ jobs:
         run: uv run mypy agentsx/ tests/ --strict
 
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Install uv
@@ -59,3 +63,30 @@ jobs:
         run: uv sync --extra dev
       - name: Run tests
         run: uv run python -m pytest -v
+
+  dogfood-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: Run strict repo security audit
+        run: uv run agentsx audit . --strict
+      - name: Run zero-API-key quick demo gate
+        run: uv run agentsx gate examples/quick_demo --strict --markdown-out agentsx-gate.md
+      - name: Run zero-API-key quick demo pytest
+        run: uv run python -m pytest examples/quick_demo/test_demo.py -v
+      - name: Upload gate summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentsx-gate-report
+          path: agentsx-gate.md

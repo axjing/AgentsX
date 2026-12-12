@@ -27,6 +27,7 @@ from agentsx.extensions.api import (
     RegisteredCommand,
 )
 from agentsx.extensions.discovery import discover_extensions
+from agentsx.extensions.otel import OTelTraceExtension
 
 __all__ = [
     "ALL_EVENTS",
@@ -48,6 +49,7 @@ __all__ = [
     "ExtensionEvent",
     "Handler",
     "InterceptorEvent",
+    "OTelTraceExtension",
     "PromptHook",
     "RegisteredCommand",
     "discover_extensions",

@@ -3,21 +3,35 @@
 import hashlib
 import json
 import re
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
+from agentsx.extensions.api import EVENT_ON_TOOL_RESULT, ExtensionAPI, ExtensionEvent
 from agentsx.protocol.errors import ProviderError
 from agentsx.protocol.events import (
+    AgentEvent,
+    ModelResponseEvent,
     StreamEvent,
     TextStreamEvent,
     ToolCallStreamEvent,
+    ToolExecutionEvent,
+    TurnEndEvent,
     UsageStreamEvent,
 )
-from agentsx.protocol.messages import AgentMessage, ToolCall
+from agentsx.protocol.messages import (
+    AgentMessage,
+    ToolCall,
+    ToolResult,
+    ToolResultStatus,
+)
+from agentsx.provider import estimate_cost_usd
 from agentsx.provider.abc import Model, Provider
+from agentsx.tools import ToolRegistry, ToolSpec
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "<REDACTED_API_KEY>"),
@@ -79,6 +93,7 @@ class CassetteStep:
     text_chunks: list[str] = field(default_factory=list)
     tool_calls: list[dict[str, object]] = field(default_factory=list)
     usage: dict[str, int] | None = None
+    tool_results: list[dict[str, object]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize step to a JSON-compatible dict."""
@@ -89,6 +104,7 @@ class CassetteStep:
             "text_chunks": list(self.text_chunks),
             "tool_calls": list(self.tool_calls),
             "usage": dict(self.usage) if self.usage is not None else None,
+            "tool_results": list(self.tool_results),
         }
 
     @classmethod
@@ -100,6 +116,12 @@ class CassetteStep:
         tool_calls = (
             [dict(tc) for tc in raw_tcs if isinstance(tc, dict)]
             if isinstance(raw_tcs, list)
+            else []
+        )
+        raw_trs = data.get("tool_results")
+        tool_results = (
+            [dict(tr) for tr in raw_trs if isinstance(tr, dict)]
+            if isinstance(raw_trs, list)
             else []
         )
         raw_usage = data.get("usage")
@@ -116,6 +138,7 @@ class CassetteStep:
             text_chunks=chunks,
             tool_calls=tool_calls,
             usage=usage,
+            tool_results=tool_results,
         )
 
 
@@ -163,6 +186,108 @@ class TrajectoryCassette:
             steps=steps,
             metadata=dict(meta) if isinstance(meta, dict) else {},
         )
+
+    @classmethod
+    def from_otlp(cls, payload: dict[str, object]) -> "TrajectoryCassette":
+        """Convert an OTLP JSON trace payload into a replayable TrajectoryCassette."""
+        spans: list[dict[str, object]] = []
+        raw_rs = payload.get("resourceSpans")
+        if isinstance(raw_rs, list):
+            for rs in raw_rs:
+                if not isinstance(rs, dict):
+                    continue
+                raw_ss = rs.get("scopeSpans")
+                if not isinstance(raw_ss, list):
+                    continue
+                for ss in raw_ss:
+                    if not isinstance(ss, dict):
+                        continue
+                    raw_sp = ss.get("spans")
+                    if isinstance(raw_sp, list):
+                        spans.extend(sp for sp in raw_sp if isinstance(sp, dict))
+
+        def _span_start(sp: dict[str, object]) -> int:
+            raw_val = sp.get("startTimeUnixNano", 0)
+            return int(raw_val) if isinstance(raw_val, (int, str)) else 0
+
+        spans.sort(key=_span_start)
+        steps: list[CassetteStep] = []
+        model_id = "unknown"
+
+        for sp in spans:
+            attrs = _decode_otlp_attributes(sp.get("attributes"))
+            sp_name = str(sp.get("name", ""))
+            req_model = str(attrs.get("gen_ai.request.model", "") or "")
+            if req_model or sp_name.startswith("llm."):
+                if req_model:
+                    model_id = req_model
+                usage: dict[str, int] | None = None
+                in_tok = attrs.get("gen_ai.usage.input_tokens")
+                out_tok = attrs.get("gen_ai.usage.output_tokens")
+                if in_tok is not None or out_tok is not None:
+                    usage = {
+                        "prompt_tokens": int(str(in_tok or 0)),
+                        "completion_tokens": int(str(out_tok or 0)),
+                    }
+                output_text = str(attrs.get("gen_ai.completion", "") or "")
+                steps.append(
+                    CassetteStep(
+                        step=len(steps) + 1,
+                        request_digest="",
+                        request_preview=str(attrs.get("gen_ai.prompt", sp_name))[:160],
+                        text_chunks=[output_text] if output_text else [],
+                        usage=usage,
+                    )
+                )
+            elif sp_name.startswith("tool.") or "tool.name" in attrs:
+                t_name = str(attrs.get("tool.name") or sp_name.removeprefix("tool."))
+                if not steps:
+                    steps.append(CassetteStep(step=1, request_digest=""))
+                target_step = steps[-1]
+                tc_id = f"otlp_tc_{len(target_step.tool_calls) + 1}"
+                target_step.tool_calls.append(
+                    {"id": tc_id, "name": t_name, "arguments": {}}
+                )
+                success = attrs.get("tool.success", True)
+                target_step.tool_results.append(
+                    {
+                        "name": t_name,
+                        "status": "success" if success else "error",
+                        "content": str(attrs.get("tool.output", "")),
+                        "tool_call_id": tc_id,
+                        "step": target_step.step,
+                    }
+                )
+
+        return cls(
+            model_id=model_id,
+            provider_name="otlp",
+            steps=steps,
+            metadata={"source": "otlp"},
+        )
+
+
+def _decode_otlp_attributes(raw_attrs: object) -> dict[str, object]:
+    """Decode an OTLP ``attributes`` array into a flat Python dictionary."""
+    result: dict[str, object] = {}
+    if not isinstance(raw_attrs, list):
+        return result
+    for entry in raw_attrs:
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("key", ""))
+        val_obj = entry.get("value")
+        if not key or not isinstance(val_obj, dict):
+            continue
+        if "stringValue" in val_obj:
+            result[key] = str(val_obj["stringValue"])
+        elif "intValue" in val_obj:
+            result[key] = int(str(val_obj["intValue"]))
+        elif "doubleValue" in val_obj:
+            result[key] = float(str(val_obj["doubleValue"]))
+        elif "boolValue" in val_obj:
+            result[key] = bool(val_obj["boolValue"])
+    return result
 
 
 def _preview_messages(messages: list[AgentMessage]) -> str:
@@ -242,6 +367,52 @@ class RecordingProvider(Provider):
         self.cassette.steps.append(recorded)
         if self._save_path is not None:
             self.cassette.save(self._save_path)
+
+    def record_tool_result(
+        self,
+        tool_name: str,
+        status: str,
+        content: str,
+        *,
+        tool_call_id: str = "",
+        step: int = 0,
+    ) -> None:
+        """Attach an observed tool execution outcome to the active cassette step."""
+        if not self.cassette.steps:
+            return
+        target_step = self.cassette.steps[-1]
+        if step > 0:
+            for item in self.cassette.steps:
+                if item.step == step:
+                    target_step = item
+                    break
+        target_step.tool_results.append(
+            {
+                "name": tool_name,
+                "tool_call_id": tool_call_id,
+                "status": status,
+                "content": redact_secrets(content),
+            }
+        )
+        if self._save_path is not None:
+            self.cassette.save(self._save_path)
+
+    def attach_extensions(self, extensions: ExtensionAPI) -> None:
+        """Subscribe to ExtensionAPI tool results to record them automatically."""
+
+        async def _on_tool_result(event: ExtensionEvent) -> None:
+            name = str(event.data.get("name", ""))
+            success = bool(event.data.get("success", True))
+            content = str(event.data.get("content", ""))
+            status = (
+                ToolResultStatus.SUCCESS.value
+                if success
+                else ToolResultStatus.ERROR.value
+            )
+            if name:
+                self.record_tool_result(name, status, content)
+
+        extensions.on(EVENT_ON_TOOL_RESULT, _on_tool_result)
 
     def format_messages(self, messages: list[AgentMessage]) -> list[dict[str, Any]]:
         """Delegate formatting to wrapped inner provider."""
@@ -358,3 +529,191 @@ class ReplayProvider(Provider):
                 self._fork_provider.tools = self.tools
             return self._fork_provider.format_messages(messages)
         return [{"role": m.role.value, "content": m.content} for m in messages]
+
+
+DEFAULT_STUB_TOOL_PATTERNS: tuple[str, ...] = (
+    "tool_web_*",
+    "tool_mcp_call",
+    "mcp_*",
+)
+
+
+class StubToolRegistry(ToolRegistry):
+    """ToolRegistry wrapper serving recorded stub outputs for external tools."""
+
+    def __init__(
+        self,
+        inner: ToolRegistry,
+        cassette: TrajectoryCassette,
+        *,
+        stub_patterns: tuple[str, ...] = DEFAULT_STUB_TOOL_PATTERNS,
+    ) -> None:
+        super().__init__()
+        self._inner = inner
+        self._stub_patterns = stub_patterns
+        self._queues: dict[str, deque[dict[str, object]]] = {}
+        for step in cassette.steps:
+            for tr in step.tool_results:
+                t_name = str(tr.get("name", ""))
+                if t_name:
+                    self._queues.setdefault(t_name, deque()).append(tr)
+
+    def get(self, name: str) -> ToolSpec | None:
+        """Look up tool spec from wrapped registry."""
+        return self._inner.get(name)
+
+    def __contains__(self, name: str) -> bool:
+        """Check whether tool exists in wrapped registry."""
+        return name in self._inner
+
+    def list_tools(self) -> list[ToolSpec]:
+        """Return visible tools from wrapped registry."""
+        return self._inner.list_tools()
+
+    def list_toolsets(self) -> dict[str, list[ToolSpec]]:
+        """Return toolset groups from wrapped registry."""
+        return self._inner.list_toolsets()
+
+    def to_openai_tools(self) -> list[dict[str, object]]:
+        """Delegate OpenAI schemas to wrapped registry."""
+        return self._inner.to_openai_tools()
+
+    def to_anthropic_tools(self) -> list[dict[str, object]]:
+        """Delegate Anthropic schemas to wrapped registry."""
+        return self._inner.to_anthropic_tools()
+
+    async def call(self, name: str, /, **kwargs: object) -> ToolResult:
+        """Serve stubbed output when *name* matches stub_patterns and has a record."""
+        if any(fnmatch(name, pat) for pat in self._stub_patterns):
+            q = self._queues.get(name)
+            if q:
+                rec = q.popleft()
+                raw_status = str(rec.get("status", "success")).lower()
+                status = (
+                    ToolResultStatus.ERROR
+                    if raw_status == "error"
+                    else ToolResultStatus.SUCCESS
+                )
+                return ToolResult(
+                    tool_call_id=str(rec.get("tool_call_id", "")),
+                    status=status,
+                    content=str(rec.get("content", "")),
+                )
+        return await self._inner.call(name, **kwargs)
+
+
+@dataclass(frozen=True)
+class ForkDiffSummary:
+    """Comparison summary between a recorded cassette and a counterfactual fork run."""
+
+    fork_at_step: int
+    original_model: str
+    forked_model: str
+    original_steps: int
+    forked_steps: int
+    original_tools: list[str]
+    forked_tools: list[str]
+    first_divergent_step: int | None
+    original_tokens: int
+    forked_tokens: int
+    original_cost_usd: float
+    forked_cost_usd: float
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize diff summary to dict."""
+        return {
+            "fork_at_step": self.fork_at_step,
+            "original_model": self.original_model,
+            "forked_model": self.forked_model,
+            "original_steps": self.original_steps,
+            "forked_steps": self.forked_steps,
+            "original_tools": list(self.original_tools),
+            "forked_tools": list(self.forked_tools),
+            "first_divergent_step": self.first_divergent_step,
+            "original_tokens": self.original_tokens,
+            "forked_tokens": self.forked_tokens,
+            "original_cost_usd": self.original_cost_usd,
+            "forked_cost_usd": self.forked_cost_usd,
+        }
+
+
+def build_fork_diff(
+    cassette: TrajectoryCassette,
+    forked_events: list[AgentEvent],
+    *,
+    fork_at_step: int,
+    forked_model: str,
+) -> ForkDiffSummary:
+    """Compare recorded cassette trajectory against a forked live execution."""
+    orig_tools: list[str] = []
+    orig_prompt = 0
+    orig_comp = 0
+    orig_cached = 0
+    for step in cassette.steps:
+        for tc in step.tool_calls:
+            orig_tools.append(str(tc.get("name", "")))
+        if step.usage:
+            orig_prompt += int(step.usage.get("prompt_tokens", 0))
+            orig_comp += int(step.usage.get("completion_tokens", 0))
+            orig_cached += int(step.usage.get("cached_tokens", 0))
+
+    fork_tools: list[str] = []
+    fork_prompt = 0
+    fork_comp = 0
+    fork_cached = 0
+    fork_turns = 0
+    for ev in forked_events:
+        if isinstance(ev, ToolExecutionEvent):
+            fork_tools.append(ev.tool_call.name)
+        elif isinstance(ev, TurnEndEvent):
+            fork_turns += 1
+        elif isinstance(ev, ModelResponseEvent) and ev.usage:
+            fork_prompt += int(ev.usage.get("prompt_tokens", 0))
+            fork_comp += int(ev.usage.get("completion_tokens", 0))
+            fork_cached += int(ev.usage.get("cached_tokens", 0))
+
+    divergent: int | None = None
+    max_len = max(len(orig_tools), len(fork_tools))
+    for idx in range(max_len):
+        o = orig_tools[idx] if idx < len(orig_tools) else None
+        f = fork_tools[idx] if idx < len(fork_tools) else None
+        if o != f:
+            divergent = idx + 1
+            break
+
+    orig_cost = (
+        estimate_cost_usd(
+            cassette.model_id,
+            {
+                "prompt_tokens": orig_prompt,
+                "completion_tokens": orig_comp,
+                "cached_tokens": orig_cached,
+            },
+        )
+        or 0.0
+    )
+    fork_cost = (
+        estimate_cost_usd(
+            forked_model or cassette.model_id,
+            {
+                "prompt_tokens": fork_prompt,
+                "completion_tokens": fork_comp,
+                "cached_tokens": fork_cached,
+            },
+        )
+        or 0.0
+    )
+    return ForkDiffSummary(
+        fork_at_step=fork_at_step,
+        original_model=cassette.model_id,
+        forked_model=forked_model or cassette.model_id,
+        original_steps=len(cassette.steps),
+        forked_steps=fork_turns,
+        original_tools=orig_tools,
+        forked_tools=fork_tools,
+        first_divergent_step=divergent,
+        original_tokens=orig_prompt + orig_comp,
+        forked_tokens=fork_prompt + fork_comp,
+        original_cost_usd=round(orig_cost, 6),
+        forked_cost_usd=round(fork_cost, 6),
+    )

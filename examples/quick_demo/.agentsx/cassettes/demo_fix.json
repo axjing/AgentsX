@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "model_id": "gpt-4o-mini",
+  "created_at": "2026-01-01T00:00:00+00:00",
+  "metadata": {
+    "demo": true,
+    "purpose": "zero-api-key quickstart"
+  },
+  "steps": [
+    {
+      "step": 1,
+      "request_digest": "",
+      "request_preview": "Read SKILL.md and report verification steps.",
+      "text_chunks": [],
+      "tool_calls": [
+        {
+          "id": "call_demo_read_1",
+          "name": "tool_file_read",
+          "arguments": {
+            "path": "SKILL.md"
+          }
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 120,
+        "completion_tokens": 24
+      },
+      "tool_results": [
+        {
+          "name": "tool_file_read",
+          "status": "success",
+          "content": "Quick Demo Verifier: run pytest offline.",
+          "tool_call_id": "call_demo_read_1",
+          "step": 1
+        }
+      ]
+    },
+    {
+      "step": 2,
+      "request_digest": "",
+      "request_preview": "tool result follow-up",
+      "text_chunks": [
+        "Verified SKILL.md offline: use pytest and AgentsX cassettes to confirm blast radius."
+      ],
+      "tool_calls": [],
+      "usage": {
+        "prompt_tokens": 180,
+        "completion_tokens": 22
+      },
+      "tool_results": []
+    }
+  ]
+}

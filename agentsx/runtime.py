@@ -24,6 +24,7 @@ from agentsx.discovery import (
     discover_skills as discover_md_skills,
 )
 from agentsx.extensions.api import ExtensionAPI
+from agentsx.extensions.otel import OTelTraceExtension
 from agentsx.orchestrator import Orchestrator
 from agentsx.protocol.errors import SessionError
 from agentsx.protocol.events import AgentEvent, ModelResponseEvent
@@ -136,6 +137,8 @@ class RuntimeConfig:
     enable_mcp: bool = False
     enable_skills: bool = True
     enable_extensions: bool = True
+    enable_otel: bool = False
+    otel_trace_dir: Path | None = None
     enable_verifier: bool = True
     enable_crystallizer: bool = True
     auto_verify: bool = False
@@ -217,6 +220,22 @@ class AgentRuntime:
         if extensions is None and cfg.enable_extensions:
             extensions = ExtensionAPI()
             extensions.load_extensions(project_dir=workspace)
+
+        if cfg.enable_otel or bool(settings.otlp_endpoint):
+            if extensions is None:
+                extensions = ExtensionAPI()
+            default_trace_dir = (
+                (workspace / ".agentsx" / "traces") if workspace is not None else None
+            )
+            OTelTraceExtension(
+                trace_dir=cfg.otel_trace_dir or default_trace_dir
+            ).attach(extensions)
+
+        attach_extensions_fn = getattr(provider, "attach_extensions", None)
+        if callable(attach_extensions_fn):
+            if extensions is None:
+                extensions = ExtensionAPI()
+            attach_extensions_fn(extensions)
 
         mcp_manager = MCPManager()
         registry = cfg.tools

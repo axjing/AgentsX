@@ -152,6 +152,10 @@ class AgentsXSettings(BaseSettings):
     )
     """User-Agent header for HTTP requests. Reads from ``AGENTSX_WEB_USER_AGENT``."""
 
+    # ── OpenTelemetry Export ──
+    otlp_endpoint: str = ""
+    """Optional OTLP HTTP/JSON endpoint URL (``AGENTSX_OTLP_ENDPOINT``)."""
+
 
 settings = AgentsXSettings()
 """Module-level singleton. Import and use directly."""

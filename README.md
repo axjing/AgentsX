@@ -20,11 +20,18 @@ Keep using Claude Code, Codex CLI, Cursor, or your own Python agents interactive
 
 ```bash
 uv sync
-# Audit local SKILL.md, commands, .py skills, AGENTS.md, and mcp.json (supports table/json/sarif)
+# Audit local or installed AI configs (100% air-gapped; supports --installed / --lock / --verify-lock / --inspect-mcp)
 uv run agentsx audit .
+uv run agentsx audit --installed --strict
+uv run agentsx audit . --lock && uv run agentsx audit . --verify-lock
+uv run agentsx audit . --changed-only --base-ref origin/main
 
-# Run unified CI gate (Security Audit + Cassette/Eval regression -> PR Markdown report)
-uv run agentsx gate . --markdown-out agentsx-gate.md
+# Run unified CI gate (Security Audit + Lockfile + Cassette/Eval regression -> PR Markdown & HTML report)
+uv run agentsx gate . --verify-lock --markdown-out agentsx-gate.md --html-out agentsx-gate.html
+
+# Or try the zero-API-key quick demo immediately ($0)
+uv run agentsx gate examples/quick_demo
+uv run python -m pytest examples/quick_demo/test_demo.py -v
 ```
 
 Copy [.github/workflows/agentsx-gate-template.yml](.github/workflows/agentsx-gate-template.yml) into any repo using `AGENTS.md`, `SKILL.md`, or `mcp.json`.
@@ -32,11 +39,16 @@ Copy [.github/workflows/agentsx-gate-template.yml](.github/workflows/agentsx-gat
 ### 2. VCR Recording, `$0` Offline Replay & Step-`K` Counterfactual Fork
 
 ```bash
-# Record a live tool-calling trajectory (auto-redacts API keys/tokens)
+# Record any external OpenAI/Anthropic agent via local proxy, or run AgentsX directly
+uv run agentsx proxy --upstream https://api.openai.com/v1 --cassette .agentsx/cassettes/ext.json --port 8787
 uv run agentsx record "Fix failing tests in app.py" --cassette .agentsx/cassettes/fix_app.json
 
-# Replay deterministically offline ($0) or fork from step 3 with a cheaper model
-uv run agentsx replay .agentsx/cassettes/fix_app.json --fork-at 3 --model deepseek-chat
+# Import existing OTLP .otlp.json traces into replayable cassettes
+uv run agentsx import-trace .agentsx/traces/sess.otlp.json --cassette .agentsx/cassettes/sess.json
+
+# Replay deterministically offline ($0) with stubbed side-effect tools, or fork with HTML/step diff
+uv run agentsx replay .agentsx/cassettes/fix_app.json --stub-tools --diff --html-out fork-diff.html
+uv run agentsx replay .agentsx/cassettes/fix_app.json --fork-at 3 --model deepseek-chat --diff
 ```
 
 ### 3. `pytest` First-Class Agent Testing (`pytest11` plugin)
@@ -106,6 +118,7 @@ agentsx/
 │                         # PathGuard, CommandGuard, OS SandboxBackend (bwrap/sandbox-exec/env)
 ├── runtime.py & agent/   # AgentRuntime (ContextVar isolation), run_agent_loop, Agent SDK,
 │                         # SubAgentRuntime, Crystallizer, SkillDistiller & CorrectionLearner
+├── extensions/           # Observer/interceptor hooks & OTLP trace exporter (otel.py)
 ├── provider/             # 10-provider TOML catalog + pricing, prompt caching, OpenAI/Anthropic/Generic
 ├── tools/                # @tool() schema coercion, lazy toolsets, AST tool_repo_outline, MCP, web, shell
 ├── discovery/            # Cross-compatible SKILL.md & .md command discovery (.agentsx/.agents/.claude)
