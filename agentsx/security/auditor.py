@@ -213,6 +213,15 @@ _SENSITIVE_SOURCE_RE = re.compile(
     r"\.netrc\b|SECRET|TOKEN|API_KEY|PASSWORD)",
     re.IGNORECASE,
 )
+_FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---", re.DOTALL)
+_ALLOWED_TOOLS_LINE_RE = re.compile(
+    r"^\s*(?:allowed[-_]tools|tools)\s*:\s*(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_WILDCARD_PERM_RE = re.compile(
+    r"(?:Bash\(\*\)|shell\(\*\)|tool_bash\(\*\)|(?:^|[\s,\"'\[\]])\*(?:$|[\s,\"'\[\]]))",
+    re.IGNORECASE,
+)
 _INLINE_IGNORE_RE = re.compile(
     r"(?:#|<!--)\s*agentsx-audit:\s*ignore\s+([A-Za-z0-9_*,\s-]+?)(?:-->|$)",
     re.IGNORECASE,
@@ -645,6 +654,30 @@ class SecurityAuditor:
                     ),
                 )
             )
+
+        fm = _FRONTMATTER_RE.match(content)
+        if fm:
+            fm_body = fm.group(1)
+            for tool_m in _ALLOWED_TOOLS_LINE_RE.finditer(fm_body):
+                val = tool_m.group(1).strip()
+                if _WILDCARD_PERM_RE.search(val):
+                    lineno = content.count("\n", 0, fm.start(1) + tool_m.start()) + 1
+                    findings.append(
+                        AuditFinding(
+                            rule_id="AX-PERM-001",
+                            severity=AuditSeverity.MEDIUM,
+                            file_path=rel_path,
+                            line=lineno,
+                            message=(
+                                "Overly permissive wildcard tool grant in "
+                                "YAML frontmatter"
+                            ),
+                            evidence=tool_m.group(0).strip()[:100],
+                            recommendation=(
+                                "Restrict allowed-tools to least-privilege tool names."
+                            ),
+                        )
+                    )
         return findings
 
     def _audit_python_skill(self, content: str, rel_path: str) -> list[AuditFinding]:

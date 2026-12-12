@@ -357,6 +357,8 @@ class TestExtensionIntegration:
         async def stream(
             messages: list[AgentMessage],
         ) -> AsyncIterator[ToolCallStreamEvent]:
+            if False:
+                yield  # pragma: no cover
             raise RuntimeError("stream crashed")
 
         provider.stream = stream

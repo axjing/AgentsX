@@ -16,6 +16,7 @@ class EvalCase:
     verify_command: str = ""
     cassette: str = ""
     stub_tools: bool = False
+    stub_patterns: list[str] = field(default_factory=list)
     workspace: str = ""
     model_name: str = ""
     mode: str = "safe"

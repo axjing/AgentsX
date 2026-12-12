@@ -58,8 +58,10 @@ async def test_harness_prompt_yields_events() -> None:
 async def test_harness_remembers_history() -> None:
     """Multiple prompt calls share the same message history."""
     harness = AgentHarness(provider=_FakeProvider(["A", "B"]))
-    await harness.prompt("First").__anext__()
-    await harness.prompt("Second").__anext__()
+    async for _ in harness.prompt("First"):
+        pass
+    async for _ in harness.prompt("Second"):
+        pass
     # Both user messages are retained across calls
     assert len(harness.messages) >= 2
     roles = [m.role for m in harness.messages]
@@ -111,7 +113,8 @@ async def test_harness_clear_history() -> None:
         provider=_FakeProvider(["a"]),
         system_prompt="You are helpful",
     )
-    await harness.prompt("Hi").__anext__()
+    async for _ in harness.prompt("Hi"):
+        pass
     harness.clear_history()
     assert len(harness.messages) == 1
     assert harness.messages[0].role == MessageRole.SYSTEM

@@ -25,6 +25,7 @@ from agentsx.testing.assertions import (
     assert_tool_never_called,
 )
 from agentsx.testing.cassette import (
+    DEFAULT_STUB_TOOL_PATTERNS,
     ReplayProvider,
     StubToolRegistry,
     TrajectoryCassette,
@@ -64,6 +65,7 @@ def load_eval_suite(suite_path: Path) -> list[EvalCase]:
                 verify_command=str(item.get("verify_command", "")),
                 cassette=str(item.get("cassette", "")),
                 stub_tools=bool(item.get("stub_tools", False)),
+                stub_patterns=[str(x) for x in (item.get("stub_patterns") or [])],
                 workspace=str(item.get("workspace", "")),
                 model_name=str(item.get("model_name", "")),
                 mode=str(item.get("mode", "safe")),
@@ -117,7 +119,16 @@ class EvalRunner:
         if case.stub_tools and loaded_cassette is not None:
             base_tools = ToolRegistry()
             base_tools.register_all(*ALL_TOOLS)
-            tools_registry = StubToolRegistry(base_tools, loaded_cassette)
+            patterns = (
+                tuple(case.stub_patterns)
+                if case.stub_patterns
+                else DEFAULT_STUB_TOOL_PATTERNS
+            )
+            tools_registry = StubToolRegistry(
+                base_tools,
+                loaded_cassette,
+                stub_patterns=patterns,
+            )
 
         cfg = RuntimeConfig(
             model_name=case.model_name or self._default_model,

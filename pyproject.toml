@@ -2,6 +2,7 @@
 name = "agentsx"
 version = "0.1.0"
 description = "A feature-rich, clean, efficient, extensible Agent Harness"
+readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
 authors = [{name = "AgentsX Contributors"}]
@@ -25,6 +26,11 @@ dependencies = [
     "rich>=13.0,<14",
     "tomli>=1.1.0; python_version < '3.11'",
 ]
+
+[project.urls]
+Homepage = "https://github.com/axjing/AgentsX"
+Repository = "https://github.com/axjing/AgentsX"
+Issues = "https://github.com/axjing/AgentsX/issues"
 
 [project.optional-dependencies]
 openai = ["openai>=1.0,<2"]

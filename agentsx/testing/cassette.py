@@ -717,3 +717,50 @@ def build_fork_diff(
         original_cost_usd=round(orig_cost, 6),
         forked_cost_usd=round(fork_cost, 6),
     )
+
+
+def extract_forked_step_views(events: list[AgentEvent]) -> list[dict[str, object]]:
+    """Group live/forked AgentEvent items into structured per-step summaries."""
+    steps: list[dict[str, object]] = []
+    cur_tools: list[dict[str, object]] = []
+    cur_texts: list[str] = []
+    cur_tokens = 0
+
+    def _flush() -> None:
+        nonlocal cur_tools, cur_texts, cur_tokens
+        if not cur_tools and not cur_texts and cur_tokens == 0:
+            return
+        steps.append(
+            {
+                "step": len(steps) + 1,
+                "tools": list(cur_tools),
+                "response": "\n".join(cur_texts),
+                "tokens": cur_tokens,
+            }
+        )
+        cur_tools = []
+        cur_texts = []
+        cur_tokens = 0
+
+    for ev in events:
+        if isinstance(ev, ToolExecutionEvent):
+            cur_tools.append(
+                {
+                    "name": ev.tool_call.name,
+                    "arguments": dict(ev.tool_call.arguments),
+                    "status": ev.result.status.value,
+                    "content": ev.result.content,
+                }
+            )
+        elif isinstance(ev, ModelResponseEvent) and not ev.delta:
+            if ev.content:
+                cur_texts.append(ev.content)
+            if ev.usage:
+                cur_tokens += int(ev.usage.get("prompt_tokens", 0)) + int(
+                    ev.usage.get("completion_tokens", 0)
+                )
+        elif isinstance(ev, TurnEndEvent):
+            _flush()
+
+    _flush()
+    return steps

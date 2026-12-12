@@ -137,6 +137,7 @@ async def _run_command(
             await proc.wait()
         except ProcessLookupError:
             pass
+        _close_proc_transport(proc)
         return subprocess.CompletedProcess(
             args=command,
             returncode=-1,
@@ -144,12 +145,22 @@ async def _run_command(
             stderr=f"command timed out after {timeout}s",
         )
 
+    _close_proc_transport(proc)
     return subprocess.CompletedProcess(
         args=command,
         returncode=proc.returncode or 0,
         stdout=stdout.decode(errors="replace"),
         stderr=stderr.decode(errors="replace"),
     )
+
+
+def _close_proc_transport(proc: asyncio.subprocess.Process) -> None:
+    """Close underlying asyncio pipe transport before loop teardown (Windows)."""
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        close_fn = getattr(transport, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 @dataclass
@@ -266,6 +277,7 @@ class ProcessManager:
         if managed.reader_tasks:
             await asyncio.gather(*managed.reader_tasks, return_exceptions=True)
 
+        _close_proc_transport(managed.proc)
         return f"Process '{process_id}' stopped (exit code {managed.proc.returncode})."
 
     async def cleanup_all(self) -> None:

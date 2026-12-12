@@ -128,6 +128,7 @@ class CassetteProxyServer:
 
         req_headers: dict[str, str] = {}
         content_length = 0
+        is_chunked = False
         for line in lines[1:]:
             if ":" not in line:
                 continue
@@ -135,21 +136,22 @@ class CassetteProxyServer:
             key = k.strip()
             val = v.strip()
             low = key.lower()
-            if low in ("host", "content-length", "connection", "accept-encoding"):
-                continue
-            req_headers[key] = val
             if low == "content-length":
                 content_length = int(val)
+                continue
+            if low == "transfer-encoding" and "chunked" in val.lower():
+                is_chunked = True
+                continue
+            if low in ("host", "connection", "accept-encoding"):
+                continue
+            req_headers[key] = val
 
-        # Preserve exact Content-Length read when body was present
-        for line in lines[1:]:
-            if line.lower().startswith("content-length:"):
-                content_length = int(line.split(":", 1)[1].strip())
-                break
-
-        body = b""
-        if content_length > 0:
+        if is_chunked:
+            body = await _read_chunked_body(reader)
+        elif content_length > 0:
             body = await reader.readexactly(content_length)
+        else:
+            body = b""
 
         await self._forward_and_record(method, path, req_headers, body, writer)
 
@@ -166,9 +168,10 @@ class CassetteProxyServer:
             await writer.wait_closed()
             return
 
-        target_url = f"{self._upstream}{path}"
+        target_url = _build_target_url(self._upstream, path)
         req_json = _safe_json_dict(body)
-        is_chat = path.split("?")[0].endswith(("/chat/completions", "/messages"))
+        path_only = path.split("?", 1)[0]
+        is_chat = path_only.endswith(("/chat/completions", "/messages", "/responses"))
         is_stream = bool(req_json.get("stream")) if req_json is not None else False
 
         try:
@@ -261,32 +264,43 @@ class CassetteProxyServer:
         *,
         is_stream: bool,
     ) -> None:
-        is_anthropic = path.split("?")[0].endswith("/messages")
+        path_only = path.split("?", 1)[0]
+        is_anthropic = path_only.endswith("/messages")
+        is_responses = path_only.endswith("/responses")
         req_model = str(req_json.get("model", "") or self._cassette.model_id)
         if req_model and req_model != "unknown":
             self._cassette.model_id = req_model
         self._cassette.provider_name = "anthropic" if is_anthropic else "openai"
 
+        raw_prompt_payload = (
+            req_json.get("input") if is_responses else req_json.get("messages", [])
+        )
         digest = hashlib.sha256(
-            json.dumps(
-                req_json.get("messages", []), sort_keys=True, ensure_ascii=False
-            ).encode("utf-8")
+            json.dumps(raw_prompt_payload, sort_keys=True, ensure_ascii=False).encode(
+                "utf-8"
+            )
         ).hexdigest()
-        preview = _extract_last_msg_preview(req_json.get("messages"))
+        preview = (
+            _extract_responses_preview(raw_prompt_payload)
+            if is_responses
+            else _extract_last_msg_preview(raw_prompt_payload)
+        )
 
         if is_stream:
-            text, tool_calls, usage = (
-                _parse_anthropic_sse(resp_bytes)
-                if is_anthropic
-                else _parse_openai_sse(resp_bytes)
-            )
+            if is_anthropic:
+                text, tool_calls, usage = _parse_anthropic_sse(resp_bytes)
+            elif is_responses:
+                text, tool_calls, usage = _parse_openai_responses_sse(resp_bytes)
+            else:
+                text, tool_calls, usage = _parse_openai_sse(resp_bytes)
         else:
             resp_json = _safe_json_dict(resp_bytes) or {}
-            text, tool_calls, usage = (
-                _parse_anthropic_json(resp_json)
-                if is_anthropic
-                else _parse_openai_json(resp_json)
-            )
+            if is_anthropic:
+                text, tool_calls, usage = _parse_anthropic_json(resp_json)
+            elif is_responses:
+                text, tool_calls, usage = _parse_openai_responses_json(resp_json)
+            else:
+                text, tool_calls, usage = _parse_openai_json(resp_json)
 
         self._cassette.steps.append(
             CassetteStep(
@@ -299,6 +313,131 @@ class CassetteProxyServer:
             )
         )
         self._cassette.save(self._save_path)
+
+
+def _build_target_url(upstream: str, path: str) -> str:
+    """Join *upstream* and *path* without duplicating trailing ``/v1`` segments."""
+    clean_upstream = upstream.rstrip("/")
+    norm_path = path if path.startswith("/") else f"/{path}"
+    if clean_upstream.endswith("/v1") and (
+        norm_path == "/v1"
+        or norm_path.startswith("/v1/")
+        or norm_path.startswith("/v1?")
+    ):
+        norm_path = norm_path[3:] or "/"
+    return f"{clean_upstream}{norm_path}"
+
+
+async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
+    """Decode an HTTP/1.1 ``Transfer-Encoding: chunked`` body stream."""
+    chunks: list[bytes] = []
+    while True:
+        size_line = await reader.readuntil(b"\r\n")
+        hex_size = size_line[:-2].split(b";", 1)[0].strip()
+        size = int(hex_size, 16)
+        if size == 0:
+            # Consume trailing CRLF after last-chunk
+            await reader.readuntil(b"\r\n")
+            break
+        chunks.append(await reader.readexactly(size))
+        await reader.readexactly(2)
+    return b"".join(chunks)
+
+
+def _extract_responses_preview(raw_input: object) -> str:
+    """Return sanitized preview string from OpenAI Responses API ``input``."""
+    if isinstance(raw_input, str):
+        return redact_secrets(" ".join(raw_input.split()))[:160]
+    return _extract_last_msg_preview(raw_input)
+
+
+def _parse_openai_responses_json(
+    data: dict[str, object],
+) -> tuple[str, list[dict[str, object]], dict[str, int] | None]:
+    texts: list[str] = []
+    tool_calls: list[dict[str, object]] = []
+    output = data.get("output")
+    if isinstance(output, list):
+        for idx, item in enumerate(output, start=1):
+            if not isinstance(item, dict):
+                continue
+            item_type = str(item.get("type", ""))
+            if item_type == "message":
+                content = item.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and part.get("text"):
+                            texts.append(str(part["text"]))
+            elif item_type == "function_call":
+                tool_calls.append(
+                    {
+                        "id": str(
+                            item.get("call_id") or item.get("id") or f"resp_tc_{idx}"
+                        ),
+                        "name": str(item.get("name", "")),
+                        "arguments": _safe_json_args(item.get("arguments")),
+                    }
+                )
+    raw_usage = data.get("usage")
+    usage: dict[str, int] | None = None
+    if isinstance(raw_usage, dict):
+        usage = {
+            "prompt_tokens": int(str(raw_usage.get("input_tokens", 0) or 0)),
+            "completion_tokens": int(str(raw_usage.get("output_tokens", 0) or 0)),
+        }
+    return "".join(texts), tool_calls, usage
+
+
+def _parse_openai_responses_sse(
+    raw: bytes,
+) -> tuple[str, list[dict[str, object]], dict[str, int] | None]:
+    texts: list[str] = []
+    tc_buf: dict[str, dict[str, object]] = {}
+    usage: dict[str, int] | None = None
+
+    for ev in _iter_sse_json_events(raw):
+        ev_type = str(ev.get("type", ""))
+        if ev_type == "response.output_text.delta" and ev.get("delta"):
+            texts.append(str(ev["delta"]))
+        elif ev_type == "response.output_item.added":
+            item = ev.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                item_id = str(
+                    item.get("id") or item.get("call_id") or f"resp_{len(tc_buf)}"
+                )
+                tc_buf[item_id] = {
+                    "id": str(item.get("call_id") or item_id),
+                    "name": str(item.get("name", "")),
+                    "args_parts": [],
+                }
+        elif ev_type == "response.function_call_arguments.delta":
+            item_id = str(ev.get("item_id", ""))
+            if item_id in tc_buf and ev.get("delta"):
+                parts = tc_buf[item_id]["args_parts"]
+                if isinstance(parts, list):
+                    parts.append(str(ev["delta"]))
+        elif ev_type == "response.completed":
+            resp_obj = ev.get("response")
+            if isinstance(resp_obj, dict) and isinstance(resp_obj.get("usage"), dict):
+                raw_usage = resp_obj["usage"]
+                usage = {
+                    "prompt_tokens": int(str(raw_usage.get("input_tokens", 0) or 0)),
+                    "completion_tokens": int(
+                        str(raw_usage.get("output_tokens", 0) or 0)
+                    ),
+                }
+
+    tool_calls: list[dict[str, object]] = [
+        {
+            "id": str(slot["id"]),
+            "name": str(slot["name"]),
+            "arguments": _safe_json_args("".join(slot["args_parts"]))
+            if isinstance(slot["args_parts"], list)
+            else {},
+        }
+        for slot in tc_buf.values()
+    ]
+    return "".join(texts), tool_calls, usage
 
 
 def _safe_json_dict(raw: bytes) -> dict[str, object] | None:
