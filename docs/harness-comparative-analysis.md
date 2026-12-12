@@ -1,7 +1,9 @@
 # AgentsX Harness Design — 多项目对比分析报告
 
-**状态**: 参考基线（已补充 Wave 5/6 VCR 回放测试与安全审计门禁体系）  
-**范围**: Pi、Tau、Hermes-Agent、OpenCode 与 AgentsX 五个项目的 Harness 工程设计对比
+**中文** | [English](harness-comparative-analysis.en.md)
+
+**状态**: 已同步至 Wave 8（含 VCR 录制代理、Step-K 分叉、安全审计与锁文件、交互式离线视图）  
+**范围**: 第 1–12 节对比 Pi、Tau、Hermes-Agent、OpenCode 与 AgentsX 的内核设计；第 13 节对比 2025–2026 测试回放与供应链安全同赛道竞品。
 
 ---
 
@@ -662,4 +664,28 @@ AgentsX 的 Harness 设计是对 Pi（分支摘要、状态机清晰度）、Tau
 5. **4 层安全栈** — 全面的纵深防御
 6. **双会话后端** — 零依赖默认 + 强大可选
 
-主要改进方向为**沙箱执行**（Pi 的 bubblewrap 模型）和**函数式 Effect 模式**（OpenCode 的可测试性优势），两者均可增量采用。
+主要内核层面的后续集成已通过 OS 沙箱（`SandboxBackend`：`bwrap` / `sandbox-exec` / `env-confined`）、`reversible` 快照回滚及全套离线 VCR 录制与安全审计体系补齐。
+
+---
+
+## 13. 2025–2026 测试回放与供应链安全竞品横向对比（Wave 5–8）
+
+### 13.1 确定性测试、回放与评测赛道
+
+| 维度 | `pydantic-evals` | `DeepEval` / `Promptfoo` | `Inspect AI` | Braintrust / LangSmith / Phoenix | **AgentsX** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **定位** | 类型化 Eval 数据集 | `pytest`/YAML 指标与红队 | 基准沙箱评测框架 | SaaS 生产可观测与 Eval 平台 | **离线 VCR 回放 + `pytest` 行为边界 + CI 门禁** |
+| **外部 Agent 零改造录制** | Logfire / OTel | SDK Wrapper | Solver 适配 | SDK Wrapper / OTel | **`CassetteProxyServer`（OpenAI / Responses / Anthropic）+ `from_otlp`** |
+| **Step-`K` 反事实分叉** | 无 | 无 | 无 | 部分 UI 回放 | **`ReplayProvider(fork_at_step=K)` + `StubToolRegistry` + 分叉 Diff** |
+| **工作区与爆炸半径断言** | 结构校验 | 偏文本/LLM Judge | 容器 Scorer | LLM / 代码 Scorer | **`assert_tool_sequence`、`assert_no_secret_leak`、`assert_only_files_modified`** |
+| **调试视图** | Logfire SaaS | Confident / 本地 CLI | `inspect view` Web | 托管 Web Dashboard | **零 CDN 单文件交互 HTML（`html_report.py`）+ `agentsx view`** |
+
+### 13.2 `SKILL.md` / `MCP` 供应链安全审计赛道
+
+| 维度 | Snyk Agent Scan (`mcp-scan`) | Cisco `mcp-scanner` / `skill-scanner` | NVIDIA `SkillSpector` | **AgentsX `agentsx audit`** |
+| :--- | :--- | :--- | :--- | :--- |
+| **云端/Token 依赖** | 需 `SNYK_TOKEN` 与 Snyk API | 静态离线 + 可选 LLM/API | 静态规则 + 可选 LLM | **100% Air-gapped 离线零 Token** |
+| **本机多客户端发现** | 支持（Claude/Cursor 等） | 多源扫描 | 包/仓库扫描 | **`--installed` 自动扫描 Claude/Cursor/Windsurf/Codex/Agents/AgentsX** |
+| **静态规则与污点分析** | 正则 + 云端 LLM | YARA + 行为代码审计 | 71 规则 + AST 污点追踪 | **Markdown/Unicode + 伴随脚本 `.sh/.ps1/.js/.ts` + Python AST `AX-PY-004/005` + YAML 权限 `AX-PERM-001`** |
+| **MCP 工具投毒与 Rug Pull** | 检测 Tool Poisoning & Rug Pull | 检测 Rug Pull & 过宽权限 | 最小权限 & 工具描述检测 | **`--inspect-mcp`（`AX-MCP-004`）+ `.agentsx/audit-lock.json` SHA-256 锁（`AX-LOCK-001`）** |
+| **与 CI 测试一体化** | 独立扫描 CLI | 独立扫描 CLI | SARIF PR 门禁 | **`agentsx gate` 一体化串联安全审计 + 锁校验 + Cassette 回归 + Baseline 成本门槛** |

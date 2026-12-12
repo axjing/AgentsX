@@ -1,8 +1,10 @@
 # AgentsX 官方教程
 
-AgentsX 是一个轻量级的 AI Agent 运行时框架：以 ReAct（Think → Act → Observe → Repeat）循环为核心，提供多 Provider 抽象、按风险分层的工具系统、多层安全策略、上下文压缩、会话管理、扩展 API 与交互式 CLI。
+**中文** | [English](tutorial.en.md)
 
-本文档面向使用者与二次开发者，覆盖从安装、CLI、Python API 到各子系统（Provider、工具、安全、上下文、会话、扩展、子代理、工作区）的完整使用方式。
+AgentsX 是一个面向 AI 智能体的**确定性录制回放测试、行为断言与供应链安全审计 Harness**（内置高韧性 ReAct Runner、多模型 SDK 与跨平台调度能力）。
+
+本文档面向开发者与 CI 集成用户，覆盖安装配置、CLI 与 Python SDK、核心运行时，以及 VCR 轨迹回放、`pytest` 插件、`agentsx audit` 供应链扫描与离线可视化工作流。
 
 > 想了解整体架构与技术方案，请参阅 [架构与技术方案](architecture.md)。
 
@@ -23,19 +25,18 @@ AgentsX 是一个轻量级的 AI Agent 运行时框架：以 ReAct（Think → A
 - [13. 事件与错误处理](#13-事件与错误处理)
 - [14. 配置参考](#14-配置参考)
 - [15. 开发与验证](#15-开发与验证)
+- [16. 确定性回放测试、安全审计与可视化工作流](#16-确定性回放测试安全审计与可视化工作流)
 
 ---
 
 ## 1. 特性总览
 
-- **ReAct 智能体循环**：`run_agent_loop()` 为纯异步生成器，驱动"思考 → 行动 → 观察 → 重复"，`max_steps` 可配置，支持 `timeout` 与中断改道（steer queue）。
-- **多 Provider 抽象**：内置 10 家提供商（OpenAI、Anthropic、Gemini、DeepSeek、Groq、OpenRouter、Ollama、vLLM、SGLang、Qwen/DashScope），Provider/Transport 双层抽象，`GenericProvider` 可接入任意 OpenAI 兼容端点。
-- **内置工具系统**：`@tool()` 装饰器自动生成 JSON Schema；按风险分层组织（read / write / exec / web / orchestration / mcp）。
-- **多层安全**：ExecutionPolicy（ALLOW/PROMPT/FORBIDDEN）+ PathGuard（路径逃逸检测）+ CommandGuard（危险命令/注入检测）+ ResourceLimits（输出截断）。
-- **上下文管理**：自动上下文压缩（基于 token 计数，CJK 感知估算），可选 LLM 摘要，追加式压缩审计轨迹。
-- **会话管理**：默认 JSONL 文件树，可选 SQLite + FTS5 全文检索；`SessionBackend` 协议统一接口，支持分支（branch）与快照回滚。
-- **扩展 API**：观察者 + 拦截器模式，异常隔离，支持 entry-points / 目录 / 内置多源自动发现。
-- **交互式 CLI**：`agentsx chat`（prompt_toolkit + rich 流式输出、工具面板、slash 命令）与 `agentsx run`（单轮脚本化）。
+- **VCR 轨迹录制与第 `K` 步分叉回放**：`RecordingProvider` / `ReplayProvider` 与框架无关 HTTP 代理 `CassetteProxyServer`（支持 OpenAI Chat Completions / Responses API 与 Anthropic Messages），自动脱敏存储至 `.agentsx/cassettes/`；支持 `$0` 离线重放、`StubToolRegistry` 与 `--fork-at K` 反事实对比。
+- **`pytest11` 插件与轨迹断言**：自动注册 `agent_cassette`、`agent_stub_tools` fixture，并提供 `assert_tool_called`、`assert_tool_sequence`、`assert_no_secret_leak`、`assert_output_matches_schema`、`assert_max_cost_usd` 与 `assert_only_files_modified`。
+- **供应链安全审计与 Rug-Pull 锁校验**：`SecurityAuditor` 支持 `SKILL.md`/命令/伴随脚本（`.sh`/`.ps1`/`.js`/`.ts`）/Python AST 污点流与混淆/MCP 工具描述投毒扫描、`--installed` 本机多客户端发现、`--changed-only` 增量扫描、`.agentsx/audit-ignore.toml` 豁免、`.agentsx/audit-lock.json` 哈希校验与 SARIF 2.1.0 输出。
+- **离线单文件可视化与 OTel 导出**：零 CDN 单文件 HTML Trace / Fork-Diff / Gate Explorer（`--html-out` 与 `agentsx view`），以及轻量 `OTelTraceExtension` 导出 W3C `.otlp.json`。
+- **ReAct 智能体循环与可逆执行**：`run_agent_loop()` 为纯异步生成器；交互 CLI 推荐 `--mode reversible`（自动快照、`SessionSnapshot` + `/undo` 无损回滚）与 OS 沙箱隔离（`bwrap` / `sandbox-exec` / `env-confined`）。
+- **多 Provider 抽象与内置调度**：10 家提供商（含 Pricing 与 Anthropic Prompt Caching）、`@tool()` 风险分层工具系统、JSONL/SQLite+FTS5 会话、经验蒸馏与跨平台 Cron 调度器。
 
 ---
 
@@ -100,29 +101,22 @@ Provider 专用变量见 [14. 配置参考](#14-配置参考) 与 [5. Provider �
 ### 3.1 交互式对话
 
 ```bash
-# 交互式聊天（默认模型取 AGENTSX_MODEL_NAME）
-agentsx chat
+# 首次配置向导与环境体检
+agentsx init
+agentsx doctor
 
-# 指定模型
-agentsx chat --model claude-sonnet-4-20250514
+# 交互式聊天（推荐 --mode reversible，自动快照支持 /undo）
+agentsx chat --workspace . --mode reversible --sandbox auto --auto-verify
 
-# 禁用全部工具
+# 指定模型与预算上限
+agentsx chat --model claude-sonnet-4-20250514 --max-budget 1.0
+
+# 跳过安全确认（ALLOW 所有工具）或禁用全部工具
+agentsx chat --allow-all
 agentsx chat --no-tools
 
-# 跳过安全确认（ALLOW 所有工具）
-agentsx chat --allow-all
-
-# 将文件工具限制在工作区内
-agentsx chat --workspace /path/to/project
-
-# 自定义系统提示词
-agentsx chat --system "You are a coding assistant."
-
-# 恢复指定会话
-agentsx chat --session <session-id>
-
-# 限制整个循环的墙钟超时（秒）
-agentsx chat --timeout 120
+# 恢复指定会话或限制墙钟超时（秒）
+agentsx chat --session <session-id> --timeout 120
 ```
 
 ### 3.2 单轮执行
@@ -748,10 +742,12 @@ Provider 调用使用 `retry_async` 装饰器实现指数退避 + 抖动（jitte
 | `AGENTSX_API_KEY` | 空 | 默认 API Key |
 | `AGENTSX_API_BASE` | 空 | 默认 API Base |
 | `AGENTSX_MAX_STEPS` | `25` | 工具迭代上限（1–200） |
-| `AGENTSX_SYSTEM_PROMPT` | `You are a helpful AI assistant.` | 默认系统提示词 |
+| `AGENTSX_COMPACT_MAX_TOKENS` | `80000` | 自动压缩 Token 预算阈值（0 = 仅消息数） |
+| `AGENTSX_SYSTEM_PROMPT` | 默认系统提示词 | 默认系统提示词 |
 | `AGENTSX_SESSION_DIR` | 空 | 会话目录（空 → `~/.agentsx/sessions/`） |
 | `AGENTSX_DISCOVERY_DIR` | 空 | 命令/技能发现目录（空 → `~/.agentsx/`） |
 | `AGENTSX_POLICY_DEFAULT` | `prompt` | 默认策略 `allow` / `prompt` / `forbidden` |
+| `AGENTSX_SANDBOX_MODE` | `off` | OS 子进程沙箱模式 `off` / `auto` / `strict` |
 | `AGENTSX_OPENAI_API_KEY` / `AGENTSX_OPENAI_API_BASE` | 空 | OpenAI |
 | `AGENTSX_ANTHROPIC_API_KEY` / `AGENTSX_ANTHROPIC_API_BASE` | 空 | Anthropic |
 | `AGENTSX_GEMINI_API_KEY` | 空 | Gemini |
@@ -762,12 +758,15 @@ Provider 调用使用 `retry_async` 装饰器实现指数退避 + 抖动（jitte
 | `AGENTSX_SGLANG_API_KEY` / `AGENTSX_SGLANG_API_BASE` | 空 | SGLang |
 | `AGENTSX_QWEN_API_KEY` / `AGENTSX_QWEN_API_BASE` | 空 | 阿里云 Qwen |
 | `AGENTSX_TOOL_TIMEOUT` | `30` | 工具执行超时（秒，1–600） |
+| `AGENTSX_EXEC_TIMEOUT` | `120` | Shell 命令超时（秒，1–3600） |
+| `AGENTSX_SHELL` | 空 | 显式覆盖 Shell（`pwsh`/`powershell`/`bash` 等） |
 | `AGENTSX_PROVIDER_RETRY_COUNT` | `3` | Provider 重试次数（0–10） |
 | `AGENTSX_PROVIDER_RETRY_BASE_DELAY` | `1.0` | 重试基础延迟（秒） |
 | `AGENTSX_LOOP_TIMEOUT` | `0` | 循环墙钟超时（秒，0 = 禁用） |
 | `AGENTSX_MAX_TOOL_OUTPUT` | `50000` | 单工具最大输出字符（0 = 不限） |
 | `AGENTSX_WEB_SEARCH_URL` | DuckDuckGo HTML | Web 搜索端点 |
 | `AGENTSX_WEB_USER_AGENT` | AgentsX UA | HTTP User-Agent |
+| `AGENTSX_OTLP_ENDPOINT` | 空 | 可选 OTLP HTTP/JSON Trace 接收端点 |
 
 在代码中读取配置：
 
@@ -787,14 +786,17 @@ settings.max_steps
 uv sync --extra dev
 
 # Lint
-uv run ruff check agentsx/ tests/
-uv run ruff format --check agentsx/ tests/
+uv run ruff check agentsx/ tests/ examples/
+uv run ruff format --check agentsx/ tests/ examples/
 
 # 类型检查（strict）
 uv run mypy agentsx/ tests/ --strict
 
-# 测试
+# 全量测试与零 API Key 示例
 uv run python -m pytest -v
+uv run python -m pytest examples/quick_demo/test_demo.py -v
+uv run agentsx audit . --strict
+uv run agentsx gate examples/quick_demo --strict
 ```
 
 ### 代码约定要点
@@ -805,4 +807,83 @@ uv run python -m pytest -v
 - Google 风格 docstring（禁止 Sphinx `:param:`）。
 - 完整类型注解；I/O 函数使用 `async def`。
 - 硬编码禁令：URL、端口、路径、密钥一律走配置/环境变量。
-- 顶层 `agentsx/compaction.py`、`agentsx/extensions.py`、`agentsx/security.py`、`agentsx/session.py` 为**向后兼容别名**（导入即 DeprecationWarning），新代码请从 `agentsx.context`、`agentsx.extensions`、`agentsx.security.policy`、`agentsx.session` 导入。
+
+---
+
+## 16. 确定性回放测试、安全审计与可视化工作流
+
+### 16.1 录制与零改造代理（`record` / `proxy` / `import-trace`）
+
+```bash
+# 直接录制 AgentsX 运行（并可附加 --trace 导出 .agentsx/traces/*.otlp.json）
+agentsx record "Fix failing tests" --cassette .agentsx/cassettes/fix.json --trace
+
+# 或用轻量 HTTP 录制代理接管 Claude Code / Codex / OpenAI SDK / LangGraph
+agentsx proxy --upstream https://api.openai.com/v1 --cassette .agentsx/cassettes/ext.json --port 8787
+
+# 从既有 OTLP Trace 文件转换回放 Cassette
+agentsx import-trace .agentsx/traces/sess.otlp.json --cassette .agentsx/cassettes/imported.json
+```
+
+### 16.2 `$0` 离线回放与第 `K` 步反事实分叉（`replay` / `view`）
+
+```bash
+# 全离线回放，并对外部/网络/指定工具启用 StubToolRegistry
+agentsx replay .agentsx/cassettes/fix.json --stub-tools --diff
+
+# 从第 3 步分叉改用更便宜模型，输出 Rich 分叉树与交互式单文件 HTML Diff 报告
+agentsx replay .agentsx/cassettes/fix.json --fork-at 3 --model deepseek-chat --diff --html-out fork.html
+
+# 离线查看任意 Cassette / OTLP Trace / Gate 报告，或启动本地只读目录 Hub
+agentsx view .agentsx/cassettes/fix.json --open
+agentsx view . --serve --port 8765 --open
+```
+
+### 16.3 `pytest` 一等公民插件与断言
+
+安装包后自动启用 `pytest11` 插件，支持 `--agentsx-record=none|once|rewrite`：
+
+```python
+from pydantic import BaseModel
+import pytest
+from agentsx import Agent
+from agentsx.testing import (
+    assert_max_cost_usd,
+    assert_no_secret_leak,
+    assert_output_matches_schema,
+    assert_tool_sequence,
+)
+
+
+class FixSummary(BaseModel):
+    passed: bool
+
+
+@pytest.mark.asyncio
+async def test_workflow(agent_cassette, agent_stub_tools, tmp_path):
+    provider = agent_cassette(strict=False)
+    tools = agent_stub_tools()  # 外部网络/MCP 自动返回录制桩结果
+    async with Agent(provider=provider, tools=tools, workspace=tmp_path, mode="safe") as agent:
+        events = [ev async for ev in agent.run("Inspect SKILL.md")]
+
+    assert_tool_sequence(events, ["tool_file_read"])
+    assert_no_secret_leak(events)
+    assert_max_cost_usd(events, "gpt-4o-mini", max_usd=0.05)
+```
+
+### 16.4 供应链安全审计、锁文件与 CI 门禁（`audit` / `gate`）
+
+```bash
+# 扫描当前仓库，或一键扫描本机已安装的 Claude/Cursor/Windsurf/Codex/AgentsX 配置
+agentsx audit . --strict
+agentsx audit --installed --strict
+
+# 仅扫描 git 变更文件；生成与校验防 Rug-Pull 锁文件（可选 --inspect-mcp 扫描工具描述）
+agentsx audit . --changed-only --base-ref origin/main
+agentsx audit . --lock
+agentsx audit . --verify-lock --inspect-mcp
+
+# 统一 CI 门禁：安全审计 + 锁校验 + 离线 Eval 回归 + 基线对比 -> Markdown / HTML
+agentsx gate . --verify-lock --baseline main-gate.json --max-cost-delta-pct 15 \
+  --markdown-out agentsx-gate.md --html-out agentsx-gate.html
+```

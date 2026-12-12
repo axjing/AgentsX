@@ -1,5 +1,7 @@
 # AgentsX 架构与技术方案
 
+**中文** | [English](architecture.en.md)
+
 **适用范围**: AgentsX Harness & Runner 核心架构说明（VCR 回放测试、安全审计门禁、ReAct Runner）
 **配套文档**: [官方教程](tutorial.md)（面向使用）、[多项目对比分析](harness-comparative-analysis.md)（设计溯源）
 
@@ -20,32 +22,34 @@ AgentsX 是一个轻量级 AI Agent 运行时框架（Agent Harness），以 **R
 分层依赖关系（高层依赖低层，禁止反向）：
 
 ```
-                        ┌──────────────────────────────┐
-                        │         CLI (typer)          │
-                        │  chat / run / slash 命令     │
-                        └──────────────┬───────────────┘
-                                       │
-          ┌────────────────────────────┼────────────────────────────┐
-          │                            v                            │
-          │              ┌──────────────────────────┐              │
-          │              │    agent (运行层)        │              │
-          │              │ loop / harness / subagent│              │
-          │              │ orchestrator            │              │
-          │              └──────┬─────────┬─────────┘              │
-          │                     │         │                        │
-          │     ┌───────────────┼─────┬───┴──────────┐             │
-          │     v               v     v              v             │
-          │  provider        tools  security       extensions      │
-          │  (LLM 抽象)      (工具)  (安全策略)     (观察者/拦截器)  │
-          │     │                                             │     │
-          │     v                                             v     │
-          │  context (上下文压缩/轨迹) ◄──── session (会话持久化)    │
-          │                                                     │
-          │  workspace (工作区) / discovery (命令/技能发现)        │
-          └───────────────────────────────────────────────────────┘
-                                       │
-                                       v
-                            protocol (消息/事件/错误 数据契约)
+                        ┌──────────────────────────────────────────────┐
+                        │                 CLI (typer)                  │
+                        │ main.py (chat/run/manage) + harness_cmds.py │
+                        │ audit / gate / record / replay / proxy / view│
+                        └──────────────────────┬───────────────────────┘
+                                               │
+          ┌────────────────────────────────────┼────────────────────────────────────┐
+          │                                    v                                    │
+          │  testing (VCR回放/Proxy/HTML/View) ──► eval (基准套/多模型矩阵)            │
+          │                                    │                                    │
+          │                                    v                                    │
+          │             runtime.py & agent (loop/harness/subagent/watchdog)         │
+          │                      verifier / distiller / crystallizer                │
+          │                                    │                                    │
+          │     ┌──────────────┬───────────────┼───────────────┬──────────────┐     │
+          │     v              v               v               v              v     │
+          │  provider        tools          security      extensions      scheduler │
+          │  (Transport)   (@tool/MCP)   (Policy/Audit/  (API & OTel)    (Cron守护) │
+          │                               Lock/Sandbox)                             │
+          │     │                                                             │     │
+          │     v                                                             v     │
+          │  context (压缩/摘要/剪枝/轨迹) ◄────────── session (JSONL/SQLite/Snapshot)│
+          │                                                                         │
+          │  workspace (Git/Worktree/Profile) / discovery (.agentsx/.agents/.claude)│
+          └────────────────────────────────────┬────────────────────────────────────┘
+                                               │
+                                               v
+                                    protocol (消息/事件/错误 数据契约)
 ```
 
 模块总览：
@@ -53,18 +57,20 @@ AgentsX 是一个轻量级 AI Agent 运行时框架（Agent Harness），以 **R
 | 模块 | 职责 | 关键文件 |
 | ------ | ------ | ---------- |
 | `protocol/` | 数据契约：消息、事件、错误分级 | `messages.py`, `events.py`, `errors.py` |
-| `provider/` | LLM 提供商抽象（Provider/Transport 双层） | `abc.py`, `factory.py`, `transport.py`, `profile.py`, `catalog.py` |
-| `agent/` | ReAct 循环、有状态 Harness、子代理 | `loop.py`, `harness.py`, `agent.py`, `subagent.py` |
-| `tools/` | 工具注册表、`@tool()` 装饰器、内置工具 | `__init__.py`, `builtin/` |
-| `security/` | 多层安全：策略、路径/命令守卫、资源限制 | `policy.py`, `path_guard.py`, `command_guard.py`, `resource_limits.py` |
-| `context/` | 上下文压缩、轨迹跟踪、工具输出剪枝 | `compaction.py`, `trajectory.py`, `tool_pruner.py` |
-| `session/` | 会话持久化（JSONL 文件树 / SQLite+FTS5） | `store.py`, `sqlite_store.py`, `snapshot.py` |
-| `extensions/` | 扩展 API（观察者 + 拦截器）、多源发现 | `api.py`, `discovery.py` |
-| `workspace/` | 工作区感知、git 状态、文件树索引 | `manager.py`, `git.py`, `file_tree.py`, `context_profile.py` |
-| `discovery/` | 基于 frontmatter 的命令/技能发现 | `loader.py`, `models.py` |
-| `cli/` | 交互式 REPL、slash 命令 | `main.py`, `repl.py`, `commands.py` |
-| `config.py` | Pydantic Settings（`AGENTSX_*`） | — |
-| `bootstrap.py` | Windows UTF-8 控制台引导 | — |
+| `provider/` | 10 家 LLM 目录、Pricing、Prompt Caching、双层传输 | `abc.py`, `factory.py`, `transport.py`, `catalog.py`, `openai.py`, `anthropic.py` |
+| `runtime.py` & `agent/` | 统一运行时生命周期、ReAct 循环、Watchdog、验证与蒸馏 | `runtime.py`, `loop.py`, `harness.py`, `agent.py`, `subagent.py`, `watchdog.py`, `verifier.py`, `distiller.py`, `crystallizer.py` |
+| `tools/` | `@tool()` Schema 推导、懒加载 Toolset、MCP 与内置工具 | `__init__.py`, `builtin/{read,write,exec,web,mcp,orchestration}/` |
+| `security/` | 三级策略、守卫、OS 沙箱、供应链审计、多客户端发现与锁校验 | `policy.py`, `path_guard.py`, `command_guard.py`, `sandbox.py`, `auditor.py`, `discovery.py`, `lockfile.py`, `saved_rules.py` |
+| `testing/` | VCR 录制脱敏/Step-K 分叉、本地 HTTP 代理、Pytest 插件、交互 HTML 与 Viewer | `cassette.py`, `proxy.py`, `assertions.py`, `pytest_plugin.py`, `html_report.py`, `viewer.py` |
+| `eval/` | 离线/线上评估套件运行器、Stub 支持与多模型对比矩阵 | `models.py`, `runner.py` |
+| `context/` | CJK 感知压缩、摘要、工具输出剪枝、规划与轨迹记录 | `compaction.py`, `compaction_entry.py`, `summarizer.py`, `tool_pruner.py`, `plan.py`, `trajectory.py` |
+| `session/` | 会话持久化（JSONL / SQLite+FTS5）与文件快照回滚 | `store.py`, `sqlite_store.py`, `snapshot.py`, `protocol.py` |
+| `extensions/` | 观察者 + 拦截器、`entry_points` 发现与 OTLP JSON 追踪导出 | `api.py`, `discovery.py`, `otel.py` |
+| `scheduler/` | 跨平台内置 Cron 调度与 Webhook/桌面通知 | `cron.py`, `store.py`, `runner.py`, `notifier.py`, `models.py` |
+| `workspace/` | 工作区检测、Git/Worktree 隔离、文件树索引与姿态识别 | `manager.py`, `git.py`, `worktree.py`, `file_tree.py`, `context_profile.py` |
+| `discovery/` | 跨 `.agentsx/`、`.agents/`、`.claude/` 的技能与命令发现 | `loader.py`, `models.py` |
+| `cli/` | 交互式 REPL、向导与 Harness/CI 子命令 | `main.py`, `harness_cmds.py`, `repl.py`, `commands.py`, `wizard.py` |
+| `config.py` / `bootstrap.py` | Pydantic Settings（`AGENTSX_*`）与 Windows UTF-8 引导 | `config.py`, `bootstrap.py` |
 
 ---
 
@@ -324,14 +330,20 @@ AgentsX 是一个轻量级 AI Agent 运行时框架（Agent Harness），以 **R
 
 ### 12.1 CLI（typer）
 
-- `agentsx chat`：prompt_toolkit 交互 + rich 流式输出/工具面板/会话信息表；`--model/--system/--no-tools/--max-steps/--allow-all/--session/--timeout/--workspace/--image/--audio/--video`；支持多模态首条消息。
-- `agentsx run "prompt"`：单轮脚本化执行。
-- **slash 命令**：`/sessions`、`/session show|switch`、`/new`、`/delete`、`/branch`、`/title`、`/compact [force]`、`/clear`、`/help`、`/exit`。会话切换后从 store 重载消息。
+- **交互与执行入口（`cli/main.py`）**：
+  - `agentsx chat`：prompt_toolkit + rich 流式交互，推荐 `--mode reversible`（工作区写前自动 `SessionSnapshot` 快照，支持 `/undo` 一键无损回滚），支持 `--sandbox off|auto|strict`、`--auto-verify`、`--max-budget`、`--image/--audio/--video`。
+  - `agentsx run "prompt"`：单轮脚本化执行（支持管道输入与 `--quiet`）。
+  - 管理子命令：`agentsx init`、`agentsx doctor`、`agentsx skills`、`agentsx schedule`、`agentsx mcp`。
+- **Harness / 测试与安全子命令（`cli/harness_cmds.py`）**：
+  - `agentsx audit`：支持本地与 `--installed` 本机多客户端配置扫描、`--changed-only` 增量扫描、`--lock`/`--verify-lock` 防 Rug-Pull 锁校验、`--inspect-mcp`、`table/json/sarif`。
+  - `agentsx record` / `replay` / `proxy` / `import-trace`：本地 VCR 录制、OpenAI/Anthropic/Responses HTTP 录制代理、OTLP 导入、`$0` 回放与 `--fork-at K --stub-tools --diff --html-out`。
+  - `agentsx eval` / `gate` / `view`：离线回归评测、多模型矩阵、统一 CI 门禁（`--baseline` / `--verify-lock` / `--markdown-out` / `--html-out`）与离线 HTML Trace/Hub 查看器。
+- **REPL Slash 命令**：`/sessions`、`/session show|switch`、`/new`、`/delete`、`/branch`、`/title`、`/status`、`/cost`、`/undo`、`/revert`、`/distill`、`/memory`、`/plan`、`/model`、`/compact [force]`、`/clear`、`/help`、`/exit`。
 
 ### 12.2 配置（Pydantic Settings）
 
-- `AgentsXSettings`：`AGENTSX_` 前缀环境变量 + 项目根 `.env`，`extra="ignore"`，模块级单例 `settings`，Provider 模块通过 `get_settings()` 运行时取用（允许运行时重配）。
-- 主要分组：Model / Agent / Session / Discovery / Security / 各 Provider Key / Tools / 高可用（重试次数、基础退避、loop 超时、最大工具输出）/ Web 工具。
+- `AgentsXSettings`：`AGENTSX_` 前缀环境变量 + 项目根 `.env`，`extra="ignore"`，通过 `get_settings()` 运行时读取。
+- 主要分组：Model / Agent / Session / Discovery / Security（`policy_default`、`sandbox_mode`）/ 10 家 Provider Key / Tools（`tool_timeout`、`exec_timeout`、`shell`）/ 高可用 / Web 工具 / OpenTelemetry（`otlp_endpoint`）。
 
 ---
 
@@ -346,7 +358,7 @@ AgentsX 是一个轻量级 AI Agent 运行时框架（Agent Harness），以 **R
 | HTTP | httpx | 异步流式 SSE 客户端 |
 | 数据序列化 | JSON/JSONL/TOML | catalog=TOML、会话=JSONL、frontmatter 手写解析 |
 | 校验 | ruff + mypy --strict + pytest | 见 AGENTS.md |
-| 前端（预留） | Vite + React + TypeScript | `frontend/` 仅为最小聊天 UI，`/api` 代理到 :8000，后端尚未实现 |
+| 离线调试视图 | 纯原生 HTML + SVG + Vanilla JS | `agentsx/testing/html_report.py` 与 `viewer.py`（零前端构建 / 零 CDN） |
 
 ---
 
@@ -365,19 +377,14 @@ AgentsX 是一个轻量级 AI Agent 运行时框架（Agent Harness），以 **R
 
 ---
 
-## 15. 已知设计与实现偏差
+## 15. 当前工程边界与设计说明
 
-以下为文档与实现不一致或待落地的点，供后续工作参考：
-
-1. **PathGuard / CommandGuard 已接入 ExecutionPolicy**：`tool_bash` 与 `tool_mcp_call` 先过 CommandGuard 判定高危命令。
-2. **`AGENTSX_POLICY_DEFAULT` 已生效**：`ExecutionPolicy.default()` 读取该配置决定默认决策。
-3. **`ContextSummarizer` 是统计式而非 LLM 摘要**：docstring 与 `max_summary_tokens` 存在偏差；运行时压缩路径（loop/harness）并不经过 `ContextManager`/`ContextSummarizer`。
-4. **`tool_mcp_call` 已全面异步化**：具备 `mcp` toolset、可配超时控制，安全受 CommandGuard 约束。
-5. **grep 剪枝适配**：`ToolPruner` 已适配纯文本 grep 格式解析。
-6. **AnthropicProvider 的 `headers` 混入 `build_kwargs`**（`anthropic.py:86`），Transport 边界略被突破。
-7. **DeepSeek `max_tokens` 特判**（`generic.py:122-123`）为 Provider 特例硬编码。
-8. **`agentsx/security.py` 与 `core/__init__.py` 为向后兼容 shim**（弃用告警），依赖解析优先包。
-9. **`AGENTSX_MAX_STEPS`/`AGENTSX_TOOL_TIMEOUT` 等资源限制未全部走环境变量**：`ResourceLimits` 为 dataclass 默认值，无 env 映射。
+1. **PathGuard / CommandGuard / SandboxBackend 已统一接入执行路径**：`tool_bash` 与 `tool_mcp_call` 先经 `CommandGuard` 与 `ExecutionPolicy` 检查，再通过 `wrap_subprocess_command` 应用 `bwrap` / `sandbox-exec` / `env-confined` 进程隔离。
+2. **`AGENTSX_POLICY_DEFAULT` 已生效**：`ExecutionPolicy.default()` 读取该配置决定默认策略决策。
+3. **上下文摘要边界**：`run_agent_loop` 在溢出恢复/自动压缩时结合统计式估算与可插拔 LLM 摘要；`ToolPruner` 已支持 grep 与编排工具结果剪枝。
+4. **`ContextProfile` 与扩展权限边界**：`agentsx audit --inspect-mcp` 默认关闭，仅在显式参数下握手探测 MCP `tools/list`，避免静态扫描误触发不可信命令。
+5. **纯 Python 零前端构建**：调试可视化（`html_report.py` 与 `viewer.py`）使用 Python 直接输出零 CDN 单文件交互式 HTML 与标准库只读 HTTP 服务。
+6. **旧版顶级兼容 shim 已清理**：所有模块统一从 `agentsx.context`、`agentsx.security`、`agentsx.extensions`、`agentsx.testing` 导入。
 
 ---
 
@@ -416,7 +423,7 @@ AgentsX 是一个轻量级 AI Agent 运行时框架（Agent Harness），以 **R
 ### 16.4 与 Pi
 
 - **FSM vs 生成器**：Pi 用显式状态机（UserInput → ContextLoad → LLMRequest → ToolExecute → ContextUpdate → Loop/Exit），每个状态有 entry/exit 函数，转换路径确定、可追溯；AgentsX 的状态隐含在生成器迭代中，控制流是代码而非状态表。
-- **沙箱**：Pi 通过 bubblewrap 实现 Linux 级沙箱隔离；AgentsX 目前的安全侧重 ExecutionPolicy + 工具级防护，无进程级沙箱。
+- **沙箱**：Pi 通过 bubblewrap 实现 Linux 级沙箱隔离；AgentsX 通过 `SandboxBackend`（`bwrap` / MacOS `sandbox-exec` / `env-confined`）结合 `reversible` 文件快照与 `ExecutionPolicy` 提供跨平台防线。
 - **优势权衡**：Pi 的确定性可调试性好于生成器，但中途打断不如 AgentsX 的 Steering 队列灵活（Pi 需通过状态转换实现）。
 
 ### 16.5 与 Tau

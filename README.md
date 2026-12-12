@@ -1,5 +1,7 @@
 # AgentsX
 
+**English** | [简体中文](README.zh-CN.md)
+
 **The Deterministic Replay, `pytest` Behavioral Testing, and Supply-Chain Security Harness for AI Agents** *(with an open-standards coding & automation runner built in).*
 
 Keep using Claude Code, Codex CLI, Cursor, or your own Python agents interactively — use **AgentsX** to **record trajectories once**, **replay at step K deterministically in `pytest` ($0 cost)**, **assert tool-call behavior & blast radius**, and **gate `SKILL.md` / `mcp.json` / `AGENTS.md` pull requests in CI**.
@@ -46,9 +48,12 @@ uv run agentsx record "Fix failing tests in app.py" --cassette .agentsx/cassette
 # Import existing OTLP .otlp.json traces into replayable cassettes
 uv run agentsx import-trace .agentsx/traces/sess.otlp.json --cassette .agentsx/cassettes/sess.json
 
-# Replay deterministically offline ($0) with stubbed side-effect tools, or fork with HTML/step diff
+# Replay deterministically offline ($0) with stubbed side-effect tools, or fork with Rich tree & HTML diff
 uv run agentsx replay .agentsx/cassettes/fix_app.json --stub-tools --diff --html-out fork-diff.html
 uv run agentsx replay .agentsx/cassettes/fix_app.json --fork-at 3 --model deepseek-chat --diff
+
+# Open interactive single-file Trace / Gate Explorer offline in your browser
+uv run agentsx view .agentsx/cassettes/fix_app.json --open
 ```
 
 ### 3. `pytest` First-Class Agent Testing (`pytest11` plugin)
@@ -112,9 +117,9 @@ res = await ask(
 
 ```
 agentsx/
-├── testing/              # TrajectoryCassette (record/redact/replay/fork), pytest11 plugin, assertions
+├── testing/              # TrajectoryCassette (record/redact/replay/fork), proxy, pytest11, html_report, viewer
 ├── eval/                 # EvalRunner, multi-model matrix, Cassette offline suites, candidate gate
-├── security/             # SecurityAuditor (AST + injection/exfil + SARIF), ExecutionPolicy,
+├── security/             # SecurityAuditor (AST taint/scripts/MCP/perms + lockfile + SARIF), ExecutionPolicy,
 │                         # PathGuard, CommandGuard, OS SandboxBackend (bwrap/sandbox-exec/env)
 ├── runtime.py & agent/   # AgentRuntime (ContextVar isolation), run_agent_loop, Agent SDK,
 │                         # SubAgentRuntime, Crystallizer, SkillDistiller & CorrectionLearner
@@ -124,19 +129,25 @@ agentsx/
 ├── discovery/            # Cross-compatible SKILL.md & .md command discovery (.agentsx/.agents/.claude)
 ├── scheduler/            # Built-in Cron parser, JSON store, async daemon, webhook/OS Notifier
 ├── session/              # Append-only JSONL, SQLite FTS5 experience search, SessionSnapshot rollback
-└── cli/                  # Typer CLI: audit, gate, record, replay, eval, chat, run, doctor, init, ...
+└── cli/                  # Typer CLI (main.py + harness_cmds.py): audit, gate, record, replay, proxy, view, ...
 ```
 
 ## Contributing & License
+
+Documentation:
+- [Tutorial (English)](docs/tutorial.en.md) / [官方教程 (中文)](docs/tutorial.md)
+- [Architecture (English)](docs/architecture.en.md) / [架构解析 (中文)](docs/architecture.md)
+- [Comparative Analysis (English)](docs/harness-comparative-analysis.en.md) / [多项目对比分析 (中文)](docs/harness-comparative-analysis.md)
 
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for 10-minute contribution tracks (adding provider pricing in TOML, contributing `SecurityAuditor` rules, or adding trace assertions).
 
 ```bash
 uv sync --extra dev
-uv run ruff format --check agentsx/ tests/
-uv run ruff check agentsx/ tests/
+uv run ruff format --check agentsx/ tests/ examples/
+uv run ruff check agentsx/ tests/ examples/
 uv run mypy agentsx/ tests/ --strict
 uv run python -m pytest -v
+uv run python -m pytest examples/quick_demo/test_demo.py -v
 ```
 
 Licensed under **Apache License 2.0** ([LICENSE](LICENSE)).
