@@ -8,6 +8,7 @@ import pytest
 from pytest import FixtureRequest, Parser
 
 from agentsx.provider.abc import Provider
+from agentsx.testing.assertions import WorkspaceBoundary
 from agentsx.testing.cassette import (
     DEFAULT_STUB_TOOL_PATTERNS,
     RecordingProvider,
@@ -15,6 +16,7 @@ from agentsx.testing.cassette import (
     StubToolRegistry,
     TrajectoryCassette,
 )
+from agentsx.testing.proxy import CassetteProxyServer
 from agentsx.tools import ToolRegistry
 from agentsx.tools.builtin import ALL_TOOLS
 
@@ -42,6 +44,19 @@ class StubToolsFactory(Protocol):
         stub_patterns: tuple[str, ...] = DEFAULT_STUB_TOOL_PATTERNS,
         cassette_path: Path | None = None,
     ) -> StubToolRegistry: ...
+
+
+class ProxyFactory(Protocol):
+    """Callable factory returned by the ``agent_proxy`` fixture."""
+
+    def __call__(
+        self,
+        upstream_url: str = "https://api.openai.com/v1",
+        *,
+        cassette_path: Path | None = None,
+        mode: str | None = None,
+        strict_replay: bool = False,
+    ) -> CassetteProxyServer: ...
 
 
 def pytest_addoption(parser: Parser) -> None:
@@ -135,13 +150,58 @@ def agent_stub_tools(agent_cassette_path: Path) -> StubToolsFactory:
     return _build
 
 
+@pytest.fixture
+def agent_proxy(
+    agent_cassette_path: Path,
+    agentsx_record_mode: str,
+) -> ProxyFactory:
+    """Return a factory creating an HTTP record/replay CassetteProxyServer.
+
+    Respects ``--agentsx-record`` (`none` -> `replay`, `once` -> `auto`,
+    `rewrite` -> `record`) so external OpenAI/Anthropic SDK agents can be
+    recorded once and replayed deterministically offline in pytest.
+    """
+    mode_map = {
+        "none": "replay",
+        "once": "auto",
+        "rewrite": "record",
+    }
+
+    def _build(
+        upstream_url: str = "https://api.openai.com/v1",
+        *,
+        cassette_path: Path | None = None,
+        mode: str | None = None,
+        strict_replay: bool = False,
+    ) -> CassetteProxyServer:
+        resolved_mode = mode or mode_map.get(agentsx_record_mode, "replay")
+        target = cassette_path or agent_cassette_path
+        return CassetteProxyServer(
+            upstream_url,
+            target,
+            mode=resolved_mode,
+            strict_replay=strict_replay,
+        )
+
+    return _build
+
+
+@pytest.fixture
+def agent_workspace(tmp_path: Path) -> WorkspaceBoundary:
+    """Isolated temporary workspace tracking before/after file-system blast radius."""
+    return WorkspaceBoundary(tmp_path / "workspace")
+
+
 __all__ = [
     "Callable",
     "CassetteFactory",
+    "ProxyFactory",
     "StubToolsFactory",
     "agent_cassette",
     "agent_cassette_path",
+    "agent_proxy",
     "agent_stub_tools",
+    "agent_workspace",
     "agentsx_record_mode",
     "pytest_addoption",
 ]

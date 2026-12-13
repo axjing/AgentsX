@@ -199,9 +199,11 @@ class PathGuard:
                 continue
             try:
                 st = os.stat(str(accumulated), follow_symlinks=False)
-                # st_reparse_tag is available on Python 3.10+
+                # st_reparse_tag is Windows-only in typeshed; getattr avoids
+                # [attr-defined] on POSIX runners.
+                reparse_tag: int = getattr(st, "st_reparse_tag", 0)
                 if hasattr(st, "st_reparse_tag"):
-                    if st.st_reparse_tag != 0:
+                    if reparse_tag != 0:
                         return PathCheckResult(
                             is_safe=False,
                             resolved=target,

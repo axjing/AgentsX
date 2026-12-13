@@ -1,7 +1,7 @@
 [project]
 name = "agentsx"
 version = "0.1.0"
-description = "A feature-rich, clean, efficient, extensible Agent Harness"
+description = "Deterministic replay, pytest behavioral boundary testing, and supply-chain security audit harness for AI agents (with built-in open-standards runner)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}

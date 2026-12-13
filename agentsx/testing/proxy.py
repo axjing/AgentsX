@@ -9,6 +9,7 @@ from types import TracebackType
 
 import httpx
 
+from agentsx.protocol.events import AgentEvent
 from agentsx.testing.cassette import (
     CassetteStep,
     TrajectoryCassette,
@@ -17,12 +18,13 @@ from agentsx.testing.cassette import (
 
 
 class CassetteProxyServer:
-    """Zero-dependency HTTP reverse proxy capturing OpenAI/Anthropic traffic.
+    """Zero-dependency HTTP record & offline-replay proxy for external AI agents.
 
     Point any external agent (Claude Code, Codex CLI, OpenAI Agents SDK,
     LangGraph, PydanticAI) at ``http://127.0.0.1:<port>`` via
     ``OPENAI_BASE_URL`` or ``ANTHROPIC_BASE_URL`` to record full multi-step
-    trajectories into a standard redacted ``TrajectoryCassette`` JSON file.
+    trajectories or replay saved ``TrajectoryCassette`` steps deterministically
+    offline ($0 API cost).
     """
 
     def __init__(
@@ -30,12 +32,21 @@ class CassetteProxyServer:
         upstream_url: str,
         save_path: Path,
         *,
+        mode: str = "record",
+        strict_replay: bool = False,
         host: str = "127.0.0.1",
         port: int = 0,
         timeout: float = 120.0,
     ) -> None:
+        norm_mode = mode.strip().lower()
+        if norm_mode not in ("record", "replay", "auto"):
+            raise ValueError(
+                f"Invalid proxy mode '{mode}'; expected 'record', 'replay', or 'auto'."
+            )
         self._upstream = upstream_url.rstrip("/")
         self._save_path = save_path
+        self._mode = norm_mode
+        self._strict_replay = strict_replay
         self._host = host
         self._requested_port = port
         self._timeout = timeout
@@ -43,6 +54,9 @@ class CassetteProxyServer:
         self._client: httpx.AsyncClient | None = None
         self._cassette = TrajectoryCassette(provider_name="proxy")
         self._bound_port = 0
+        self._effective_mode = norm_mode
+        self._replay_used: set[int] = set()
+        self._replay_cursor = 0
 
     @property
     def port(self) -> int:
@@ -56,12 +70,35 @@ class CassetteProxyServer:
 
     @property
     def cassette(self) -> TrajectoryCassette:
-        """Recorded TrajectoryCassette captured so far."""
+        """Recorded or loaded TrajectoryCassette."""
         return self._cassette
 
+    @property
+    def effective_mode(self) -> str:
+        """Active proxy mode resolved at start (``record`` or ``replay``)."""
+        return self._effective_mode
+
+    @property
+    def events(self) -> list[AgentEvent]:
+        """Convert captured or replayed cassette steps to ``AgentEvent`` list."""
+        return self._cassette.to_events()
+
     async def start(self) -> None:
-        """Bind socket and begin forwarding requests."""
-        self._client = httpx.AsyncClient(timeout=self._timeout)
+        """Bind socket and start recording upstream or replaying cassette."""
+        if self._mode == "auto":
+            self._effective_mode = "replay" if self._save_path.is_file() else "record"
+        else:
+            self._effective_mode = self._mode
+
+        self._replay_used = set()
+        self._replay_cursor = 0
+        if self._effective_mode == "replay":
+            self._cassette = TrajectoryCassette.load(self._save_path)
+            self._client = None
+        else:
+            self._cassette = TrajectoryCassette(provider_name="proxy")
+            self._client = httpx.AsyncClient(timeout=self._timeout)
+
         self._server = await asyncio.start_server(
             self._handle_connection,
             self._host,
@@ -72,7 +109,7 @@ class CassetteProxyServer:
             self._bound_port = int(sockets[0].getsockname()[1])
 
     async def stop(self) -> Path:
-        """Shut down server, close HTTP client, and flush redacted cassette."""
+        """Shut down server, close HTTP client, and flush recorded cassette."""
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -80,7 +117,9 @@ class CassetteProxyServer:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
-        return self._cassette.save(self._save_path)
+        if self._effective_mode == "record":
+            return self._cassette.save(self._save_path)
+        return self._save_path.resolve()
 
     async def __aenter__(self) -> "CassetteProxyServer":
         await self.start()
@@ -153,7 +192,117 @@ class CassetteProxyServer:
         else:
             body = b""
 
+        if self._effective_mode == "replay":
+            await self._serve_replay(path, body, writer)
+            return
+
         await self._forward_and_record(method, path, req_headers, body, writer)
+
+    async def _serve_replay(
+        self,
+        path: str,
+        body: bytes,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Serve synthetic OpenAI/Anthropic HTTP JSON or SSE from saved cassette."""
+        path_only = path.split("?", 1)[0]
+        is_anthropic = path_only.endswith("/messages")
+        is_responses = path_only.endswith("/responses")
+        req_json = _safe_json_dict(body) or {}
+        is_stream = bool(req_json.get("stream"))
+        raw_prompt = (
+            req_json.get("input") if is_responses else req_json.get("messages", [])
+        )
+        digest = hashlib.sha256(
+            json.dumps(raw_prompt, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+
+        step = self._next_replay_step(digest)
+        try:
+            if step is None:
+                err_payload = json.dumps(
+                    {
+                        "error": {
+                            "message": (
+                                "AgentsX proxy cassette exhausted or digest mismatch"
+                            ),
+                            "type": "cassette_replay_error",
+                        }
+                    }
+                ).encode("utf-8")
+                await self._write_response_head(
+                    writer,
+                    409,
+                    httpx.Headers({"Content-Type": "application/json"}),
+                    content_length=len(err_payload),
+                )
+                writer.write(err_payload)
+                await writer.drain()
+                return
+
+            model = str(
+                req_json.get("model") or self._cassette.model_id or "agentsx-replay"
+            )
+            if is_stream:
+                sse_bytes = _build_replay_sse(
+                    step,
+                    model=model,
+                    is_anthropic=is_anthropic,
+                    is_responses=is_responses,
+                )
+                await self._write_response_head(
+                    writer,
+                    200,
+                    httpx.Headers(
+                        {
+                            "Content-Type": "text/event-stream; charset=utf-8",
+                            "Cache-Control": "no-cache",
+                        }
+                    ),
+                    content_length=len(sse_bytes),
+                )
+                writer.write(sse_bytes)
+                await writer.drain()
+            else:
+                json_bytes = _build_replay_json(
+                    step,
+                    model=model,
+                    is_anthropic=is_anthropic,
+                    is_responses=is_responses,
+                )
+                await self._write_response_head(
+                    writer,
+                    200,
+                    httpx.Headers({"Content-Type": "application/json"}),
+                    content_length=len(json_bytes),
+                )
+                writer.write(json_bytes)
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    def _next_replay_step(self, request_digest: str) -> CassetteStep | None:
+        """Locate next matching CassetteStep by digest or sequential cursor."""
+        steps = self._cassette.steps
+        for idx, item in enumerate(steps):
+            if idx in self._replay_used:
+                continue
+            if item.request_digest and item.request_digest == request_digest:
+                self._replay_used.add(idx)
+                self._replay_cursor = max(self._replay_cursor, idx + 1)
+                return item
+
+        if self._strict_replay:
+            return None
+
+        while self._replay_cursor < len(steps):
+            idx = self._replay_cursor
+            self._replay_cursor += 1
+            if idx not in self._replay_used:
+                self._replay_used.add(idx)
+                return steps[idx]
+        return None
 
     async def _forward_and_record(
         self,
@@ -679,3 +828,337 @@ def _parse_anthropic_sse(
         else None
     )
     return "".join(texts), tool_calls, usage
+
+
+def _build_replay_json(
+    step: CassetteStep,
+    *,
+    model: str,
+    is_anthropic: bool,
+    is_responses: bool,
+) -> bytes:
+    """Serialize a recorded CassetteStep into an HTTP JSON response body."""
+    text = "".join(step.text_chunks)
+    usage = step.usage or {"prompt_tokens": 0, "completion_tokens": 0}
+    in_tok = int(usage.get("prompt_tokens", 0))
+    out_tok = int(usage.get("completion_tokens", 0))
+
+    if is_anthropic:
+        blocks: list[dict[str, object]] = []
+        if text:
+            blocks.append({"type": "text", "text": text})
+        for idx, tc in enumerate(step.tool_calls, start=1):
+            blocks.append(
+                {
+                    "type": "tool_use",
+                    "id": str(tc.get("id") or f"toolu_replay_{step.step}_{idx}"),
+                    "name": str(tc.get("name", "")),
+                    "input": tc.get("arguments")
+                    if isinstance(tc.get("arguments"), dict)
+                    else {},
+                }
+            )
+        payload: dict[str, object] = {
+            "id": f"msg_replay_{step.step}",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": blocks,
+            "stop_reason": "tool_use" if step.tool_calls else "end_turn",
+            "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
+        }
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    if is_responses:
+        output_items: list[dict[str, object]] = []
+        if text:
+            output_items.append(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": text}],
+                }
+            )
+        for idx, tc in enumerate(step.tool_calls, start=1):
+            raw_args = tc.get("arguments")
+            arg_str = (
+                json.dumps(raw_args, ensure_ascii=False)
+                if isinstance(raw_args, dict)
+                else str(raw_args or "{}")
+            )
+            output_items.append(
+                {
+                    "type": "function_call",
+                    "call_id": str(tc.get("id") or f"resp_replay_{step.step}_{idx}"),
+                    "name": str(tc.get("name", "")),
+                    "arguments": arg_str,
+                }
+            )
+        payload = {
+            "id": f"resp_replay_{step.step}",
+            "object": "response",
+            "model": model,
+            "output": output_items,
+            "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
+        }
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    msg: dict[str, object] = {"role": "assistant", "content": text or None}
+    if step.tool_calls:
+        msg["tool_calls"] = [
+            {
+                "id": str(tc.get("id") or f"call_replay_{step.step}_{idx}"),
+                "type": "function",
+                "function": {
+                    "name": str(tc.get("name", "")),
+                    "arguments": json.dumps(
+                        tc.get("arguments")
+                        if isinstance(tc.get("arguments"), dict)
+                        else {},
+                        ensure_ascii=False,
+                    ),
+                },
+            }
+            for idx, tc in enumerate(step.tool_calls, start=1)
+        ]
+    payload = {
+        "id": f"chatcmpl-replay-{step.step}",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": msg,
+                "finish_reason": "tool_calls" if step.tool_calls else "stop",
+            }
+        ],
+        "usage": {
+            "prompt_tokens": in_tok,
+            "completion_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+        },
+    }
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _build_replay_sse(
+    step: CassetteStep,
+    *,
+    model: str,
+    is_anthropic: bool,
+    is_responses: bool,
+) -> bytes:
+    """Serialize a recorded CassetteStep into an HTTP SSE stream payload."""
+    text = "".join(step.text_chunks)
+    usage = step.usage or {"prompt_tokens": 0, "completion_tokens": 0}
+    in_tok = int(usage.get("prompt_tokens", 0))
+    out_tok = int(usage.get("completion_tokens", 0))
+    frames: list[str] = []
+
+    def _sse(obj: dict[str, object], event: str = "") -> str:
+        prefix = f"event: {event}\n" if event else ""
+        return f"{prefix}data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+    if is_anthropic:
+        frames.append(
+            _sse(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": f"msg_replay_{step.step}",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": model,
+                        "usage": {"input_tokens": in_tok},
+                    },
+                },
+                event="message_start",
+            )
+        )
+        block_idx = 0
+        if text:
+            frames.append(
+                _sse(
+                    {
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {"type": "text", "text": ""},
+                    },
+                    event="content_block_start",
+                )
+            )
+            frames.append(
+                _sse(
+                    {
+                        "type": "content_block_delta",
+                        "index": block_idx,
+                        "delta": {"type": "text_delta", "text": text},
+                    },
+                    event="content_block_delta",
+                )
+            )
+            frames.append(
+                _sse(
+                    {"type": "content_block_stop", "index": block_idx},
+                    event="content_block_stop",
+                )
+            )
+            block_idx += 1
+        for idx, tc in enumerate(step.tool_calls, start=1):
+            tc_args = (
+                tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+            )
+            frames.append(
+                _sse(
+                    {
+                        "type": "content_block_start",
+                        "index": block_idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": str(
+                                tc.get("id") or f"toolu_replay_{step.step}_{idx}"
+                            ),
+                            "name": str(tc.get("name", "")),
+                        },
+                    },
+                    event="content_block_start",
+                )
+            )
+            frames.append(
+                _sse(
+                    {
+                        "type": "content_block_delta",
+                        "index": block_idx,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": json.dumps(tc_args, ensure_ascii=False),
+                        },
+                    },
+                    event="content_block_delta",
+                )
+            )
+            frames.append(
+                _sse(
+                    {"type": "content_block_stop", "index": block_idx},
+                    event="content_block_stop",
+                )
+            )
+            block_idx += 1
+        frames.append(
+            _sse(
+                {
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": "tool_use" if step.tool_calls else "end_turn"
+                    },
+                    "usage": {"output_tokens": out_tok},
+                },
+                event="message_delta",
+            )
+        )
+        frames.append(_sse({"type": "message_stop"}, event="message_stop"))
+        return "".join(frames).encode("utf-8")
+
+    if is_responses:
+        if text:
+            frames.append(_sse({"type": "response.output_text.delta", "delta": text}))
+        for idx, tc in enumerate(step.tool_calls, start=1):
+            tc_args = (
+                tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+            )
+            frames.append(
+                _sse(
+                    {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "function_call",
+                            "call_id": str(
+                                tc.get("id") or f"resp_replay_{step.step}_{idx}"
+                            ),
+                            "name": str(tc.get("name", "")),
+                            "arguments": json.dumps(tc_args, ensure_ascii=False),
+                        },
+                    }
+                )
+            )
+        frames.append(
+            _sse(
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": f"resp_replay_{step.step}",
+                        "usage": {
+                            "input_tokens": in_tok,
+                            "output_tokens": out_tok,
+                        },
+                    },
+                }
+            )
+        )
+        frames.append("data: [DONE]\n\n")
+        return "".join(frames).encode("utf-8")
+
+    if text:
+        frames.append(
+            _sse(
+                {
+                    "id": f"chatcmpl-replay-{step.step}",
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [
+                        {"index": 0, "delta": {"role": "assistant", "content": text}}
+                    ],
+                }
+            )
+        )
+    if step.tool_calls:
+        delta_tcs = [
+            {
+                "index": idx,
+                "id": str(tc.get("id") or f"call_replay_{step.step}_{idx + 1}"),
+                "type": "function",
+                "function": {
+                    "name": str(tc.get("name", "")),
+                    "arguments": json.dumps(
+                        tc.get("arguments")
+                        if isinstance(tc.get("arguments"), dict)
+                        else {},
+                        ensure_ascii=False,
+                    ),
+                },
+            }
+            for idx, tc in enumerate(step.tool_calls)
+        ]
+        frames.append(
+            _sse(
+                {
+                    "id": f"chatcmpl-replay-{step.step}",
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"tool_calls": delta_tcs}}],
+                }
+            )
+        )
+    frames.append(
+        _sse(
+            {
+                "id": f"chatcmpl-replay-{step.step}",
+                "object": "chat.completion.chunk",
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": "tool_calls" if step.tool_calls else "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": in_tok,
+                    "completion_tokens": out_tok,
+                    "total_tokens": in_tok + out_tok,
+                },
+            }
+        )
+    )
+    frames.append("data: [DONE]\n\n")
+    return "".join(frames).encode("utf-8")

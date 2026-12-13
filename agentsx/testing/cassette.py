@@ -266,6 +266,75 @@ class TrajectoryCassette:
             metadata={"source": "otlp"},
         )
 
+    def to_events(self) -> list[AgentEvent]:
+        """Convert recorded cassette steps into standard ``AgentEvent`` items.
+
+        Allows trajectories recorded from external HTTP agents (via
+        ``CassetteProxyServer``) or imported from OTLP traces to be asserted
+        directly with ``assert_tool_called``, ``assert_max_cost_usd``, etc.
+        """
+        events: list[AgentEvent] = []
+        for item in self.steps:
+            text = "".join(item.text_chunks)
+            if text or item.usage is not None or not item.tool_calls:
+                events.append(
+                    ModelResponseEvent(
+                        content=text,
+                        delta=False,
+                        usage=dict(item.usage) if item.usage is not None else None,
+                    )
+                )
+            results_by_id: dict[str, dict[str, object]] = {}
+            results_by_name: dict[str, list[dict[str, object]]] = {}
+            for tr in item.tool_results:
+                tc_id = str(tr.get("tool_call_id", "") or "")
+                if tc_id:
+                    results_by_id[tc_id] = tr
+                t_name = str(tr.get("name", "") or "")
+                if t_name:
+                    results_by_name.setdefault(t_name, []).append(tr)
+
+            for idx, tc in enumerate(item.tool_calls, start=1):
+                tc_id = str(tc.get("id") or f"cass_tc_{item.step}_{idx}")
+                tc_name = str(tc.get("name", "") or "unknown")
+                raw_args = tc.get("arguments")
+                args: dict[str, Any] = (
+                    dict(raw_args) if isinstance(raw_args, dict) else {}
+                )
+                matched = results_by_id.get(tc_id)
+                if matched is None and tc_name in results_by_name:
+                    bucket = results_by_name[tc_name]
+                    if bucket:
+                        matched = bucket.pop(0)
+                status_raw = (
+                    str(matched.get("status", "success"))
+                    if matched is not None
+                    else "success"
+                )
+                status = (
+                    ToolResultStatus.ERROR
+                    if status_raw.lower() == ToolResultStatus.ERROR.value
+                    else ToolResultStatus.SUCCESS
+                )
+                content = str(matched.get("content", "")) if matched is not None else ""
+                events.append(
+                    ToolExecutionEvent(
+                        tool_call=ToolCall(id=tc_id, name=tc_name, arguments=args),
+                        result=ToolResult(
+                            tool_call_id=tc_id,
+                            status=status,
+                            content=content,
+                        ),
+                    )
+                )
+            events.append(
+                TurnEndEvent(
+                    turn=item.step,
+                    had_tool_calls=bool(item.tool_calls),
+                )
+            )
+        return events
+
 
 def _decode_otlp_attributes(raw_attrs: object) -> dict[str, object]:
     """Decode an OTLP ``attributes`` array into a flat Python dictionary."""

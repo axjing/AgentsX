@@ -329,7 +329,7 @@ def _build_fork_tree(
 def register_harness_commands(app: typer.Typer, console: Console) -> None:
     """Attach Harness, Eval, Audit, Replay, Gate, Proxy, and View CLI commands."""
 
-    @app.command("eval")
+    @app.command("eval", rich_help_panel="Behavioral Testing & CI Gate")
     def eval_suite_cmd(
         suite_file: Path = typer.Argument(  # noqa: B008
             ...,
@@ -440,7 +440,7 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
         if fail_on_error and report.passed_cases < report.total_cases:
             raise typer.Exit(code=1)
 
-    @app.command("audit")
+    @app.command("audit", rich_help_panel="Supply-Chain Security Audit")
     def audit_cmd(
         target: str = typer.Argument(".", help="Skill/MCP file or workspace root"),
         strict: bool = typer.Option(
@@ -490,6 +490,11 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
             "-o",
             help="Optional output file path for report",
         ),
+        sarif_out: str = typer.Option(
+            "",
+            "--sarif-out",
+            help="Write SARIF 2.1.0 JSON report (e.g. agentsx-audit.sarif)",
+        ),
     ) -> None:
         """Audit SKILL.md, commands, scripts, .py skills, AGENTS.md, and mcp.json."""
         report, lock_path, client_counts = _run_security_audit(
@@ -501,6 +506,13 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
             lock=lock,
             verify_lock=verify_lock,
         )
+        if sarif_out:
+            s_path = Path(sarif_out)
+            s_path.parent.mkdir(parents=True, exist_ok=True)
+            s_path.write_text(
+                json.dumps(report.to_sarif(), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
         norm_fmt = fmt.strip().lower()
         if norm_fmt == "json":
             rendered = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
@@ -559,7 +571,7 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
         if lock_path is not None:
             console.print(f"[dim]Audit lockfile written to {lock_path}[/dim]")
 
-    @app.command("record")
+    @app.command("record", rich_help_panel="Record & Replay (VCR Harness)")
     def record_cmd(
         prompt: str = typer.Argument(..., help="Prompt to execute and record"),
         cassette: str = typer.Option(
@@ -605,7 +617,7 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
         console.print(output)
         console.print(f"[dim]Recorded cassette saved to {cass_path}[/dim]")
 
-    @app.command("replay")
+    @app.command("replay", rich_help_panel="Record & Replay (VCR Harness)")
     def replay_cmd(
         cassette_file: str = typer.Argument(..., help="Path to saved cassette JSON"),
         prompt: str = typer.Option(
@@ -745,7 +757,7 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
                 )
                 console.print(diff_table)
 
-    @app.command("gate")
+    @app.command("gate", rich_help_panel="Behavioral Testing & CI Gate")
     def gate_cmd(
         workspace: str = typer.Argument(".", help="Repository workspace root"),
         suite: str = typer.Option(
@@ -806,6 +818,11 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
             "",
             "--html-out",
             help="Write standalone self-contained HTML gate report to file",
+        ),
+        sarif_out: str = typer.Option(
+            "",
+            "--sarif-out",
+            help="Write SARIF 2.1.0 security report for GitHub Code Scanning",
         ),
     ) -> None:
         """Run unified AI-repo CI gate: skill/MCP audit + replay regression eval."""
@@ -931,6 +948,14 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
                 ),
                 encoding="utf-8",
             )
+        if sarif_out:
+            s_path = Path(sarif_out)
+            s_path.parent.mkdir(parents=True, exist_ok=True)
+            s_path.write_text(
+                json.dumps(audit_report.to_sarif(), indent=2, ensure_ascii=False)
+                + "\n",
+                encoding="utf-8",
+            )
 
         payload: dict[str, Any] = {
             "passed": overall_ok,
@@ -954,7 +979,7 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
         if not overall_ok:
             raise typer.Exit(code=1)
 
-    @app.command("proxy")
+    @app.command("proxy", rich_help_panel="Record & Replay (VCR Harness)")
     def proxy_cmd(
         upstream: str = typer.Option(
             "https://api.openai.com/v1",
@@ -966,25 +991,39 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
             ".agentsx/cassettes/proxy.json",
             "--cassette",
             "-c",
-            help="Destination TrajectoryCassette JSON path",
+            help="Destination or source TrajectoryCassette JSON path",
+        ),
+        mode: str = typer.Option(
+            "record",
+            "--mode",
+            help="Proxy mode: 'record', 'replay' (offline $0), or 'auto'",
+        ),
+        replay: bool = typer.Option(
+            False,
+            "--replay",
+            help="Shortcut for --mode replay (serve recorded cassette offline)",
         ),
         host: str = typer.Option("127.0.0.1", "--host", help="Bind host"),
         port: int = typer.Option(8787, "--port", "-p", help="Local listening port"),
     ) -> None:
-        """Run a local HTTP recording proxy for any external OpenAI/Anthropic agent."""
+        """Run a local HTTP record/replay proxy for external OpenAI/Anthropic agents."""
         save_path = Path(cassette).resolve()
+        eff_mode = "replay" if replay else mode
 
         async def _serve() -> None:
-            server = CassetteProxyServer(upstream, save_path, host=host, port=port)
+            server = CassetteProxyServer(
+                upstream, save_path, mode=eff_mode, host=host, port=port
+            )
             await server.start()
             console.print(
-                f"[green]AgentsX recording proxy listening on {server.url}[/green]"
+                f"[green]AgentsX {server.effective_mode} proxy listening on "
+                f"{server.url}[/green]"
             )
             console.print(
                 f"Set [cyan]OPENAI_BASE_URL={server.url}/v1[/cyan] or "
                 f"[cyan]ANTHROPIC_BASE_URL={server.url}[/cyan]"
             )
-            console.print(f"[dim]Press Ctrl+C to stop and save {save_path}[/dim]")
+            console.print(f"[dim]Press Ctrl+C to stop ({save_path})[/dim]")
             try:
                 await asyncio.Event().wait()
             finally:
@@ -993,9 +1032,9 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
         try:
             asyncio.run(_serve())
         except KeyboardInterrupt:
-            console.print(f"[dim]Proxy stopped; cassette saved to {save_path}[/dim]")
+            console.print(f"[dim]Proxy stopped ({save_path})[/dim]")
 
-    @app.command("import-trace")
+    @app.command("import-trace", rich_help_panel="Record & Replay (VCR Harness)")
     def import_trace_cmd(
         trace_file: str = typer.Argument(..., help="Path to OTLP .otlp.json file"),
         cassette: str = typer.Option(
@@ -1023,7 +1062,7 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
             f"(model={loaded.model_id}) -> {out_path}"
         )
 
-    @app.command("view")
+    @app.command("view", rich_help_panel="Record & Replay (VCR Harness)")
     def view_cmd(
         target: str = typer.Argument(
             ".",

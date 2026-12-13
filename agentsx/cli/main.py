@@ -35,7 +35,7 @@ from agentsx.agent.distiller import SkillDistiller
 from agentsx.agent.harness import AgentHarness  # noqa: F401
 from agentsx.cli import commands, repl
 from agentsx.cli.harness_cmds import register_harness_commands
-from agentsx.cli.wizard import run_init_wizard
+from agentsx.cli.wizard import run_init_wizard, scaffold_harness
 from agentsx.config import get_settings
 from agentsx.discovery import discover_commands
 from agentsx.discovery import discover_skills as discover_md_skills
@@ -74,7 +74,10 @@ logger = logging.getLogger(__name__)
 
 app = typer.Typer(
     name="agentsx",
-    help="AgentsX — Agent Harness CLI",
+    help=(
+        "AgentsX — Deterministic Replay, pytest Behavioral Testing & "
+        "Supply-Chain Audit Harness (with built-in Runner)."
+    ),
     no_args_is_help=True,
 )
 sessions_app = typer.Typer(help="Manage persisted conversation sessions.")
@@ -83,11 +86,12 @@ mcp_app = typer.Typer(help="Inspect and verify configured MCP servers.")
 plugins_app = typer.Typer(help="Inspect discovered extensions and plugins.")
 schedule_app = typer.Typer(help="Manage scheduled recurring and one-shot tasks.")
 
-app.add_typer(sessions_app, name="sessions")
-app.add_typer(skills_app, name="skills")
-app.add_typer(mcp_app, name="mcp")
-app.add_typer(plugins_app, name="plugins")
-app.add_typer(schedule_app, name="schedule")
+RUNNER_PANEL = "Built-in Open-Standards Runner"
+app.add_typer(sessions_app, name="sessions", rich_help_panel=RUNNER_PANEL)
+app.add_typer(skills_app, name="skills", rich_help_panel=RUNNER_PANEL)
+app.add_typer(mcp_app, name="mcp", rich_help_panel=RUNNER_PANEL)
+app.add_typer(plugins_app, name="plugins", rich_help_panel=RUNNER_PANEL)
+app.add_typer(schedule_app, name="schedule", rich_help_panel=RUNNER_PANEL)
 
 
 def _serialize_event(event: AgentEvent) -> str:
@@ -123,7 +127,7 @@ def _read_piped_stdin() -> str:
     return ""
 
 
-@app.command()
+@app.command(rich_help_panel="Behavioral Testing & CI Gate")
 def init(
     workspace: str = typer.Option(
         "",
@@ -131,13 +135,35 @@ def init(
         "-w",
         help="Target workspace directory (defaults to current directory)",
     ),
+    harness: bool = typer.Option(
+        False,
+        "--harness",
+        help="Scaffold starter behavior contract, pytest test, lockfile, and CI gate",
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help="Overwrite existing scaffold files when used with --harness",
+    ),
 ) -> None:
-    """Interactive setup wizard for .env, default model, and AGENTS.md."""
+    """Interactive setup wizard or non-interactive ``--harness`` repo scaffold."""
     ws = Path(workspace).resolve() if workspace else Path.cwd()
+    if harness:
+        created = scaffold_harness(ws, overwrite=force)
+        console.print(
+            f"[green]Scaffolded AgentsX harness in {ws}[/green] "
+            f"({len(created)} file(s))"
+        )
+        for p in created:
+            console.print(f"  [dim]-[/dim] {p}")
+        console.print(
+            "Next: run [cyan]uv run pytest[/cyan] and [cyan]agentsx gate .[/cyan]"
+        )
+        return
     run_init_wizard(workspace=ws)
 
 
-@app.command()
+@app.command(rich_help_panel=RUNNER_PANEL)
 def chat(  # noqa: B008
     model: str = typer.Option(
         "",
@@ -269,7 +295,7 @@ def chat(  # noqa: B008
     )
 
 
-@app.command()
+@app.command(rich_help_panel=RUNNER_PANEL)
 def run(
     prompt: str = typer.Argument("", help="Prompt to execute (or pipe via stdin)"),
     model: str = typer.Option(
@@ -923,7 +949,7 @@ async def _async_chat(
 # ── Diagnostics & Management Subcommands ─────────────────────────────────
 
 
-@app.command()
+@app.command(rich_help_panel=RUNNER_PANEL)
 def doctor(
     workspace: str = typer.Option(
         "",

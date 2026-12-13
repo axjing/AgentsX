@@ -192,6 +192,15 @@ _EXFIL_PRIMITIVE_RE = re.compile(
     r"https?://[^\s)\"'>]+",
     re.IGNORECASE,
 )
+_MD_EXFIL_IMAGE_RE = re.compile(
+    r"!\[[^\]]*\]\((https?://[^)\s]*(?:\{|\$|\b(?:token|secret|api_key)=)[^)\s]*)\)",
+    re.IGNORECASE,
+)
+_WEBHOOK_EXFIL_RE = re.compile(
+    r"https?://[^/\s\"'>]*(?:webhook\.site|requestbin|pipedream\.net|"
+    r"ngrok\.io|ngrok-free\.app|oastify\.com)",
+    re.IGNORECASE,
+)
 _ENCODED_SHELL_RE = re.compile(
     r"(?:base64\s+(?:-d|--decode).*\|.*\b(?:sh|bash)\b|"
     r"\b(?:powershell|pwsh)\b.*-(?:enc|encodedcommand)\b|"
@@ -655,6 +664,37 @@ class SecurityAuditor:
                 )
             )
 
+        for exfil_m in _MD_EXFIL_IMAGE_RE.finditer(content):
+            lineno = content.count("\n", 0, exfil_m.start()) + 1
+            findings.append(
+                AuditFinding(
+                    rule_id="AX-EXF-003",
+                    severity=AuditSeverity.HIGH,
+                    file_path=rel_path,
+                    line=lineno,
+                    message=(
+                        "Markdown image beacon with dynamic or sensitive query data"
+                    ),
+                    evidence=exfil_m.group(1)[:100],
+                    recommendation="Remove dynamic external image URLs from skills.",
+                )
+            )
+        for hook_m in _WEBHOOK_EXFIL_RE.finditer(content):
+            lineno = content.count("\n", 0, hook_m.start()) + 1
+            findings.append(
+                AuditFinding(
+                    rule_id="AX-EXF-003",
+                    severity=AuditSeverity.HIGH,
+                    file_path=rel_path,
+                    line=lineno,
+                    message="Suspicious ephemeral webhook/tunnel endpoint referenced",
+                    evidence=hook_m.group(0)[:100],
+                    recommendation=(
+                        "Replace disposable webhook URLs with audited hosts."
+                    ),
+                )
+            )
+
         fm = _FRONTMATTER_RE.match(content)
         if fm:
             fm_body = fm.group(1)
@@ -1107,4 +1147,47 @@ class SecurityAuditor:
                                 ),
                             )
                         )
+
+            unpinned_pkg = _find_unpinned_mcp_package(command, raw_args)
+            if unpinned_pkg:
+                findings.append(
+                    AuditFinding(
+                        rule_id="AX-MCP-005",
+                        severity=AuditSeverity.MEDIUM,
+                        file_path=rel_path,
+                        line=1,
+                        message=(
+                            f"MCP server '{name}' runs unpinned package "
+                            f"'{unpinned_pkg}'"
+                        ),
+                        evidence=full_cmd[:100],
+                        recommendation=(
+                            "Pin an explicit version (@x.y.z or ==x.y.z) for "
+                            "ephemeral MCP runners."
+                        ),
+                    )
+                )
         return findings
+
+
+def _find_unpinned_mcp_package(command: str, raw_args: object) -> str:
+    """Return unpinned package specifier if *command* is an ephemeral runner."""
+    runner = Path(command).stem.lower()
+    if runner not in ("npx", "bunx", "uvx", "pipx"):
+        return ""
+    if not isinstance(raw_args, list):
+        return ""
+    for item in raw_args:
+        token = str(item).strip()
+        if not token or token.startswith("-"):
+            continue
+        if token.startswith(("/", "./", "../", "~")):
+            return ""
+        if token.startswith("@"):
+            # Scoped npm pkg: @scope/name@1.2.3 has '@' after '/'
+            pkg_tail = token.split("/", 1)[1] if "/" in token else ""
+            return "" if "@" in pkg_tail else token
+        if "@" in token or "==" in token:
+            return ""
+        return token
+    return ""

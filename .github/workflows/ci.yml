@@ -14,7 +14,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -33,7 +33,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -55,6 +55,7 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          cache-dependency-glob: "uv.lock"
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -71,7 +72,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -83,7 +84,7 @@ jobs:
       - name: Run zero-API-key quick demo gate
         run: uv run agentsx gate examples/quick_demo --strict --markdown-out agentsx-gate.md --html-out agentsx-gate.html
       - name: Run zero-API-key quick demo pytest
-        run: uv run python -m pytest examples/quick_demo/test_demo.py -v
+        run: uv run python -m pytest examples/quick_demo/test_demo.py examples/proxy_boundary_demo/test_external_agent.py -v
       - name: Upload gate summary
         if: always()
         uses: actions/upload-artifact@v6

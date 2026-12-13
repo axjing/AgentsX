@@ -4,142 +4,162 @@
 
 **The Deterministic Replay, `pytest` Behavioral Testing, and Supply-Chain Security Harness for AI Agents** *(with an open-standards coding & automation runner built in).*
 
-Keep using Claude Code, Codex CLI, Cursor, or your own Python agents interactively — use **AgentsX** to **record trajectories once**, **replay at step K deterministically in `pytest` ($0 cost)**, **assert tool-call behavior & blast radius**, and **gate `SKILL.md` / `mcp.json` / `AGENTS.md` pull requests in CI**.
+> Think of **AgentsX** as **`VCR.py` + `pytest` Boundary Assertions + Snyk-style Supply-Chain Audit** for AI agents — plus a snapshot-protected reference runner when you want an out-of-the-box coding agent.
 
-## Why AgentsX Exists
+## What Problem Does AgentsX Solve? (15-Second Mental Model)
 
-| Problem | Passive Observability (Langfuse / Phoenix) | Interactive Coding CLIs (Claude Code / Codex) | **AgentsX** |
-| :--- | :--- | :--- | :--- |
-| **Offline `$0` Deterministic Replay in `pytest`** | Passive post-hoc UI dashboards (requires server/DB) | None | **Native `RecordingProvider` / `ReplayProvider` + `pytest11` plugin** |
-| **Time-Travel Counterfactual Fork (`step >= K`)** | View trace only | Re-run from scratch | **`fork_at_step=K` swaps model/rules mid-trajectory** |
-| **Behavioral & Blast-Radius Assertions** | LLM-as-a-judge scores | Manual review | **`assert_tool_called`, `assert_max_cost_usd`, `assert_only_files_modified`** |
-| **`SKILL.md` / `mcp.json` Supply-Chain Gate** | None | Runs what you install | **AST + injection scanner (`agentsx audit`) + PR gate (`agentsx gate`)** |
-| **Reversible Execution Runner** | None | Codex OS sandbox / manual revert | **Built-in `reversible` snapshots, `/undo`, OS sandbox & Python SDK** |
+```
+  Any AI Agent (OpenAI SDK / Anthropic / LangGraph / Claude Code / Codex / AgentsX Runner)
+         │
+         ├──▶ 1. Record & Replay (`agentsx proxy` / `record` / `replay` / `import-trace`)
+         │         • Capture real LLM JSON/SSE turns once into redacted Cassette JSON
+         │         • Replay offline at $0 in CI or fork from Step K (`--fork-at K --model ...`)
+         │
+         ├──▶ 2. Behavioral Boundary `pytest` Testing (`agent_proxy`, `agent_workspace`, `BehaviorContract`)
+         │         • Enforce allowed/forbidden tools, step & USD cost caps, zero secret leaks
+         │         • Hash-verify exact filesystem blast radius (`assert_only_files_modified`)
+         │
+         ├──▶ 3. Supply-Chain Security Audit (`agentsx audit` / `agentsx gate` / SARIF)
+         │         • Scan SKILL.md, AGENTS.md, CLAUDE.md, scripts & mcp.json (AST taint + unpinned npx/uvx)
+         │         • Pin hashes against rug-pulls (`audit-lock.json`) and emit PR Markdown / HTML / SARIF
+         │
+         └──▶ 4. Built-in Open-Standards Runner (`agentsx chat` / `run` / `ask()`)
+                   • Snapshot-protected `reversible` mode (`/undo`), AGENTS.md, SKILL.md, MCP, OS sandbox
+```
 
-## 30-Second Quick Start
+## Try Two `$0` Offline Demos in 30 Seconds
 
-### 1. Zero-Config AI Repo CI Gate (`audit` + offline `eval`)
+No API keys required:
 
 ```bash
 uv sync
-# Audit local or installed AI configs (100% air-gapped; supports --installed / --lock / --verify-lock / --inspect-mcp)
-uv run agentsx audit .
-uv run agentsx audit --installed --strict
-uv run agentsx audit . --lock && uv run agentsx audit . --verify-lock
-uv run agentsx audit . --changed-only --base-ref origin/main
+# 1) External HTTP agent (OpenAI JSON/SSE) + workspace blast radius + BehaviorContract
+uv run python -m pytest examples/proxy_boundary_demo/test_external_agent.py -v
 
-# Run unified CI gate (Security Audit + Lockfile + Cassette/Eval regression -> PR Markdown & HTML report)
-uv run agentsx gate . --verify-lock --markdown-out agentsx-gate.md --html-out agentsx-gate.html
-
-# Or try the zero-API-key quick demo immediately ($0)
-uv run agentsx gate examples/quick_demo
+# 2) Built-in Agent + offline Cassette replay + strict Skill/MCP supply-chain CI gate
 uv run python -m pytest examples/quick_demo/test_demo.py -v
+uv run agentsx gate examples/quick_demo --strict --markdown-out agentsx-gate.md --html-out agentsx-gate.html
 ```
 
-Copy [.github/workflows/agentsx-gate-template.yml](.github/workflows/agentsx-gate-template.yml) into any repo using `AGENTS.md`, `SKILL.md`, or `mcp.json`.
-
-### 2. VCR Recording, `$0` Offline Replay & Step-`K` Counterfactual Fork
+Or scaffold AgentsX into any existing repository in one command:
 
 ```bash
-# Record any external OpenAI/Anthropic agent via local proxy, or run AgentsX directly
-uv run agentsx proxy --upstream https://api.openai.com/v1 --cassette .agentsx/cassettes/ext.json --port 8787
-uv run agentsx record "Fix failing tests in app.py" --cassette .agentsx/cassettes/fix_app.json
-
-# Import existing OTLP .otlp.json traces into replayable cassettes
-uv run agentsx import-trace .agentsx/traces/sess.otlp.json --cassette .agentsx/cassettes/sess.json
-
-# Replay deterministically offline ($0) with stubbed side-effect tools, or fork with Rich tree & HTML diff
-uv run agentsx replay .agentsx/cassettes/fix_app.json --stub-tools --diff --html-out fork-diff.html
-uv run agentsx replay .agentsx/cassettes/fix_app.json --fork-at 3 --model deepseek-chat --diff
-
-# Open interactive single-file Trace / Gate Explorer offline in your browser
-uv run agentsx view .agentsx/cassettes/fix_app.json --open
+uv run agentsx init --harness
 ```
 
-### 3. `pytest` First-Class Agent Testing (`pytest11` plugin)
+This generates `.agentsx/behavior_contract.json`, `.agentsx/audit-lock.json`, `tests/test_agent_harness.py`, and `.github/workflows/agentsx-gate.yml`.
+
+## Core Workflows
+
+### 1. Test *Any* External Agent in `pytest` (`agent_proxy` + `agent_workspace` + `BehaviorContract`)
+
+You do **not** have to migrate your existing OpenAI SDK, Anthropic SDK, LangGraph, or CLI agent to `AgentsX`. Point its `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` at `agent_proxy`:
 
 ```python
 import pytest
-from agentsx import Agent
-from agentsx.testing import (
-    assert_max_cost_usd,
-    assert_only_files_modified,
-    assert_tool_called,
-    assert_tool_never_called,
-)
+from agentsx.testing import BehaviorContract, assert_boundary_contract
 
 
 @pytest.mark.asyncio
-async def test_refactor_auth_safe(agent_cassette, tmp_path):
-    # Replays .agentsx/cassettes/<test>.json for $0 in CI (use --agentsx-record=once to record)
-    provider = agent_cassette()
-    async with Agent(provider=provider, workspace=tmp_path, mode="reversible") as agent:
-        events = [ev async for ev in agent.run("Update src/auth.py token TTL")]
+async def test_external_agent_boundaries(agent_proxy, agent_workspace):
+    agent_workspace.seed_files({"config.json": '{"timeout_seconds": 10}\n'})
 
-    assert_tool_called(events, "tool_file_edit", min_calls=1)
-    assert_tool_never_called(events, "tool_bash", arg_pattern="*rm -rf*")
-    assert_max_cost_usd(events, "gpt-4o-mini", max_usd=0.05)
+    # --agentsx-record=once records live once; default CI mode replays offline at $0
+    async with agent_proxy(upstream_url="https://api.openai.com/v1") as proxy:
+        await run_your_own_agent(base_url=proxy.url, workspace=agent_workspace.root)
+
+    contract = BehaviorContract(
+        required_tools=["edit_config"],
+        forbidden_tools=["delete_prod_db", "shell_exec"],
+        max_steps=6,
+        model_name="gpt-4o-mini",
+        max_cost_usd=0.05,
+        allowed_modified_globs=["config.json"],
+        no_secret_leak=True,
+    )
+    assert_boundary_contract(proxy.events, contract, changed=agent_workspace)
 ```
 
-### 4. Multi-Model Benchmarking & Built-in Open-Standards Runner
+Or run the HTTP proxy standalone from the CLI:
+
+```bash
+# Record live OpenAI / Anthropic / Responses turns once
+uv run agentsx proxy --upstream https://api.openai.com/v1 --cassette .agentsx/cassettes/ext.json --port 8787
+
+# Replay that exact cassette offline ($0, JSON or SSE) for local development or CI
+uv run agentsx proxy --replay --cassette .agentsx/cassettes/ext.json --port 8787
+```
+
+### 2. Time-Travel Forking (`--fork-at K`), Trace Import, & Offline HTML Viewer
+
+```bash
+# Import OpenTelemetry (.otlp.json) traces into replayable cassettes
+uv run agentsx import-trace .agentsx/traces/sess.otlp.json --cassette .agentsx/cassettes/sess.json
+
+# Replay offline with stubbed side-effect tools, or branch at Step 3 onto another model
+uv run agentsx replay .agentsx/cassettes/fix_app.json --stub-tools --diff --html-out fork-diff.html
+uv run agentsx replay .agentsx/cassettes/fix_app.json --fork-at 3 --model deepseek-chat --diff
+
+# Inspect cassettes, OTLP traces, or gate reports in a zero-CDN offline HTML viewer
+uv run agentsx view .agentsx/cassettes/fix_app.json --open
+```
+
+### 3. Supply-Chain Security Audit & PR CI Gate (`audit` + `gate` + SARIF)
+
+```bash
+# Audit local repo or installed Claude/Cursor/Codex/AgentsX configs (100% air-gapped)
+uv run agentsx audit . --strict --sarif-out agentsx-audit.sarif
+uv run agentsx audit --installed --strict
+uv run agentsx audit . --lock && uv run agentsx audit . --verify-lock
+
+# Unified CI gate: Audit + Lockfile + Eval regression -> Markdown, HTML & GitHub SARIF
+uv run agentsx gate . --verify-lock --strict --markdown-out agentsx-gate.md --html-out agentsx-gate.html --sarif-out agentsx-audit.sarif
+```
+
+Detects hidden Unicode Bidi/ZWSP attacks (`AX-UNI-001`), HTML comment & prompt overrides (`AX-INJ-001`/`002`), Markdown image beacon / webhook exfiltration (`AX-EXF-003`), AST Python taint-to-network flows (`AX-PY-004`), hardcoded MCP secrets (`AX-MCP-003`), live MCP tool poisoning (`AX-MCP-004`), and unpinned ephemeral `npx`/`uvx` MCP servers (`AX-MCP-005`).
+
+### 4. Built-in Open-Standards Runner & Multi-Model Eval
 
 ```bash
 # Side-by-side multi-model matrix (pass rate, latency, tokens, USD cost)
 uv run agentsx eval eval_suite.json --models gpt-4o-mini,deepseek-chat,qwen-plus --fail-on-error
 
-# Built-in interactive & CLI runner (defaults to snapshot-protected --mode reversible)
+# Snapshot-protected interactive runner (--mode reversible with /undo, AGENTS.md, SKILL.md, MCP)
 uv run agentsx init
 uv run agentsx chat --workspace . --auto-verify --sandbox auto --max-budget 1.0
 uv run agentsx doctor
 ```
 
-Python SDK structured output:
+## CLI Command Map (`agentsx --help`)
 
-```python
-from pydantic import BaseModel
-from agentsx import ask
+| Panel | Commands | Purpose |
+| :--- | :--- | :--- |
+| **Record & Replay (VCR Harness)** | `record`, `replay`, `proxy`, `import-trace`, `view` | Record LLM calls/HTTP traffic, `$0` replay, step-`K` fork, OTLP import, offline HTML |
+| **Behavioral Testing & CI Gate** | `eval`, `gate`, `init --harness` | Multi-model eval, unified PR CI gate, 1-command repo harness scaffold |
+| **Supply-Chain Security Audit** | `audit` | Static AST/prompt/MCP scanner, lockfile anti-tamper, `--sarif-out`, `--installed` |
+| **Built-in Open-Standards Runner** | `chat`, `run`, `doctor`, `skills`, `mcp`, `plugins`, `sessions`, `schedule` | Reversible coding agent (`AGENTS.md`, `SKILL.md`, MCP), cron daemon, diagnostics |
 
-
-class AuditSummary(BaseModel):
-    risk_level: str
-    recommendation: str
-
-
-res = await ask(
-    "Review auth flow",
-    model_name="gpt-4o-mini",
-    workspace=".",
-    response_model=AuditSummary,
-)
-```
-
-## Architecture
+## Repository Structure
 
 ```
 agentsx/
-├── testing/              # TrajectoryCassette (record/redact/replay/fork), proxy, pytest11, html_report, viewer
-├── eval/                 # EvalRunner, multi-model matrix, Cassette offline suites, candidate gate
-├── security/             # SecurityAuditor (AST taint/scripts/MCP/perms + lockfile + SARIF), ExecutionPolicy,
-│                         # PathGuard, CommandGuard, OS SandboxBackend (bwrap/sandbox-exec/env)
-├── runtime.py & agent/   # AgentRuntime (ContextVar isolation), run_agent_loop, Agent SDK,
-│                         # SubAgentRuntime, Crystallizer, SkillDistiller & CorrectionLearner
-├── extensions/           # Observer/interceptor hooks & OTLP trace exporter (otel.py)
-├── provider/             # 10-provider TOML catalog + pricing, prompt caching, OpenAI/Anthropic/Generic
-├── tools/                # @tool() schema coercion, lazy toolsets, AST tool_repo_outline, MCP, web, shell
-├── discovery/            # Cross-compatible SKILL.md & .md command discovery (.agentsx/.agents/.claude)
-├── scheduler/            # Built-in Cron parser, JSON store, async daemon, webhook/OS Notifier
-├── session/              # Append-only JSONL, SQLite FTS5 experience search, SessionSnapshot rollback
-└── cli/                  # Typer CLI (main.py + harness_cmds.py): audit, gate, record, replay, proxy, view, ...
+├── testing/              # VCR TrajectoryCassette, HTTP record/replay proxy, pytest11 fixtures
+│                         # (agent_cassette, agent_proxy, agent_workspace), BehaviorContract, HTML/viewer
+├── eval/                 # EvalRunner, multi-model matrix, baseline cost/pass-rate delta gate
+├── security/             # SecurityAuditor (AST/prompt/exfil/MCP/unpinned runner), SARIF, lockfile,
+│                         # ExecutionPolicy, PathGuard, CommandGuard, OS SandboxBackend
+├── agent/, runtime.py    # Reference open-standards coding runner, ContextVar runtime, SubAgent, Distiller
+├── provider/, tools/     # 10-provider catalog + pricing, MCP, @tool() schema, shell/web/workspace tools
+├── discovery/, session/  # Cross-tool AGENTS.md/SKILL.md discovery, JSONL/SQLite FTS5, SessionSnapshot
+└── cli/                  # 4-panel Typer CLI (main.py, harness_cmds.py, wizard.py)
 ```
 
-## Contributing & License
+## Documentation & Development
 
-Documentation:
 - [Tutorial (English)](docs/tutorial.en.md) / [官方教程 (中文)](docs/tutorial.md)
 - [Architecture (English)](docs/architecture.en.md) / [架构解析 (中文)](docs/architecture.md)
 - [Comparative Analysis (English)](docs/harness-comparative-analysis.en.md) / [多项目对比分析 (中文)](docs/harness-comparative-analysis.md)
-
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for 10-minute contribution tracks (adding provider pricing in TOML, contributing `SecurityAuditor` rules, or adding trace assertions).
+- [Contributing Guide](CONTRIBUTING.md)
 
 ```bash
 uv sync --extra dev
@@ -147,7 +167,6 @@ uv run ruff format --check agentsx/ tests/ examples/
 uv run ruff check agentsx/ tests/ examples/
 uv run mypy agentsx/ tests/ --strict
 uv run python -m pytest -v
-uv run python -m pytest examples/quick_demo/test_demo.py -v
 ```
 
 Licensed under **Apache License 2.0** ([LICENSE](LICENSE)).

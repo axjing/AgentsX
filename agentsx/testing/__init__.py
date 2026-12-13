@@ -2,8 +2,14 @@
 
 from agentsx.testing.assertions import (
     AgentTraceAssertionError,
+    BehaviorContract,
+    WorkspaceBoundary,
+    WorkspaceDiff,
+    assert_boundary_contract,
     assert_max_cost_usd,
     assert_max_steps,
+    assert_no_external_urls,
+    assert_no_files_modified,
     assert_no_secret_leak,
     assert_no_watchdog_loops,
     assert_only_files_modified,
@@ -33,6 +39,7 @@ from agentsx.testing.viewer import discover_workspace_artifacts, load_view_html
 
 __all__ = [
     "AgentTraceAssertionError",
+    "BehaviorContract",
     "CassetteProxyServer",
     "CassetteStep",
     "ForkDiffSummary",
@@ -40,8 +47,13 @@ __all__ = [
     "ReplayProvider",
     "StubToolRegistry",
     "TrajectoryCassette",
+    "WorkspaceBoundary",
+    "WorkspaceDiff",
+    "assert_boundary_contract",
     "assert_max_cost_usd",
     "assert_max_steps",
+    "assert_no_external_urls",
+    "assert_no_files_modified",
     "assert_no_secret_leak",
     "assert_no_watchdog_loops",
     "assert_only_files_modified",

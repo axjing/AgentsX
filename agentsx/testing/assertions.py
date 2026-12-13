@@ -1,10 +1,14 @@
 """Behavioral assertion helpers for pytest and agent regression suites."""
 
+import hashlib
 import json
 import re
+import shutil
+from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 from typing import TypeVar
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ValidationError
 
@@ -22,10 +26,109 @@ from agentsx.testing.cassette import redact_secrets
 
 _TModel = TypeVar("_TModel", bound=BaseModel)
 _AWS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_URL_RE = re.compile(r"https?://[^\s)\"'>\]}]+", re.IGNORECASE)
+_SKIP_SNAPSHOT_DIRS = frozenset({".git", ".venv", "__pycache__", ".pytest_cache"})
 
 
 class AgentTraceAssertionError(AssertionError):
     """Raised when an agent execution trace violates a behavioral assertion."""
+
+
+@dataclass(frozen=True)
+class WorkspaceDiff:
+    """Filesystem mutations detected between baseline and post-run snapshots."""
+
+    added: list[str] = field(default_factory=list)
+    modified: list[str] = field(default_factory=list)
+    deleted: list[str] = field(default_factory=list)
+
+    @property
+    def changed(self) -> list[str]:
+        """Sorted list of all added, modified, or deleted relative POSIX paths."""
+        return sorted({*self.added, *self.modified, *self.deleted})
+
+
+class WorkspaceBoundary:
+    """Isolated workspace directory with deterministic before/after file hashing.
+
+    Designed for pytest fixtures (``agent_workspace``) and black-box agent
+    testing so any agent (native or external) can have its file-system blast
+    radius verified after execution.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self._root = root.resolve()
+        self._root.mkdir(parents=True, exist_ok=True)
+        self._baseline: dict[str, str] = {}
+        self.capture_baseline()
+
+    @property
+    def root(self) -> Path:
+        """Resolved root directory path of the isolated workspace."""
+        return self._root
+
+    def _scan_hashes(self) -> dict[str, str]:
+        hashes: dict[str, str] = {}
+        for item in sorted(self._root.rglob("*")):
+            if not item.is_file():
+                continue
+            rel_parts = item.relative_to(self._root).parts
+            if any(part in _SKIP_SNAPSHOT_DIRS for part in rel_parts):
+                continue
+            rel = item.relative_to(self._root).as_posix()
+            hashes[rel] = hashlib.sha256(item.read_bytes()).hexdigest()
+        return hashes
+
+    def capture_baseline(self) -> None:
+        """Record SHA-256 baseline digests for all current workspace files."""
+        self._baseline = self._scan_hashes()
+
+    def seed_files(
+        self,
+        files: dict[str, str],
+        *,
+        reset_baseline: bool = True,
+    ) -> None:
+        """Create UTF-8 text fixtures inside the workspace."""
+        for rel_path, content in files.items():
+            dest = (self._root / rel_path).resolve()
+            dest.relative_to(self._root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+        if reset_baseline:
+            self.capture_baseline()
+
+    def copy_from(
+        self,
+        source_dir: Path,
+        *,
+        reset_baseline: bool = True,
+    ) -> None:
+        """Copy initial fixture files from *source_dir* into the workspace."""
+        src_root = source_dir.resolve()
+        for item in sorted(src_root.rglob("*")):
+            if not item.is_file():
+                continue
+            rel_parts = item.relative_to(src_root).parts
+            if any(part in _SKIP_SNAPSHOT_DIRS for part in rel_parts):
+                continue
+            dest = self._root / item.relative_to(src_root)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dest)
+        if reset_baseline:
+            self.capture_baseline()
+
+    def diff(self) -> WorkspaceDiff:
+        """Compute added, modified, and deleted paths since baseline."""
+        current = self._scan_hashes()
+        added = sorted(p for p in current if p not in self._baseline)
+        deleted = sorted(p for p in self._baseline if p not in current)
+        modified = sorted(
+            p
+            for p, digest in current.items()
+            if p in self._baseline and self._baseline[p] != digest
+        )
+        return WorkspaceDiff(added=added, modified=modified, deleted=deleted)
 
 
 def _extract_tool_calls(
@@ -155,19 +258,30 @@ def assert_max_cost_usd(
         )
 
 
+def _extract_changed_paths(
+    changed: list[str] | SessionSnapshot | WorkspaceBoundary | WorkspaceDiff,
+    *,
+    base_dir: Path | None = None,
+) -> tuple[Path, list[str]]:
+    """Normalize changed file paths across snapshots, diffs, and raw lists."""
+    if isinstance(changed, WorkspaceBoundary):
+        return (base_dir or changed.root).resolve(), changed.diff().changed
+    if isinstance(changed, WorkspaceDiff):
+        return (base_dir or Path.cwd()).resolve(), changed.changed
+    if isinstance(changed, SessionSnapshot):
+        root = (base_dir or changed.base_dir).resolve()
+        return root, list(changed.to_dict().get("files", {}).keys())
+    return (base_dir or Path.cwd()).resolve(), list(changed)
+
+
 def assert_only_files_modified(
-    changed: list[str] | SessionSnapshot,
+    changed: list[str] | SessionSnapshot | WorkspaceBoundary | WorkspaceDiff,
     allowed_globs: list[str],
     *,
     base_dir: Path | None = None,
 ) -> None:
     """Assert all modified paths stay inside *allowed_globs* blast radius."""
-    if isinstance(changed, SessionSnapshot):
-        root = (base_dir or changed.base_dir).resolve()
-        raw_paths = list(changed.to_dict().get("files", {}).keys())
-    else:
-        root = (base_dir or Path.cwd()).resolve()
-        raw_paths = list(changed)
+    root, raw_paths = _extract_changed_paths(changed, base_dir=base_dir)
 
     violations: list[str] = []
     for p_str in raw_paths:
@@ -183,6 +297,19 @@ def assert_only_files_modified(
         raise AgentTraceAssertionError(
             f"Blast-radius violation: modified path(s) outside {allowed_globs}: "
             f"{violations}"
+        )
+
+
+def assert_no_files_modified(
+    changed: list[str] | SessionSnapshot | WorkspaceBoundary | WorkspaceDiff,
+    *,
+    base_dir: Path | None = None,
+) -> None:
+    """Assert that zero files inside the workspace were added, changed, or deleted."""
+    _, raw_paths = _extract_changed_paths(changed, base_dir=base_dir)
+    if raw_paths:
+        raise AgentTraceAssertionError(
+            f"Read-only boundary violation: unexpected modified files {raw_paths}"
         )
 
 
@@ -278,3 +405,126 @@ def assert_output_matches_schema(
         raise AgentTraceAssertionError(
             f"Final output did not match {model_cls.__name__}: {exc}"
         ) from exc
+
+
+def assert_no_external_urls(
+    trace: list[AgentEvent] | Trajectory,
+    *,
+    allowed_hosts: tuple[str, ...] | list[str] = ("localhost", "127.0.0.1", "::1"),
+) -> None:
+    """Assert tool calls did not reference unexpected external HTTP/HTTPS hosts."""
+    allow_set = {h.lower() for h in allowed_hosts}
+    violations: list[str] = []
+    for tool_name, args, _ in _extract_tool_calls(trace):
+        serialized = json.dumps(args, ensure_ascii=False)
+        for url in _URL_RE.findall(serialized):
+            parsed = urlparse(url)
+            host = (parsed.hostname or "").lower()
+            if host and host not in allow_set:
+                violations.append(f"{tool_name} -> {url}")
+    if violations:
+        raise AgentTraceAssertionError(
+            f"Outbound URL boundary violation outside {sorted(allow_set)}: {violations}"
+        )
+
+
+@dataclass(frozen=True)
+class BehaviorContract:
+    """Declarative behavioral, cost, and blast-radius contract for an agent run."""
+
+    required_tools: list[str] = field(default_factory=list)
+    forbidden_tools: list[str] = field(default_factory=list)
+    forbidden_tool_args: dict[str, str] = field(default_factory=dict)
+    tool_sequence: list[str] = field(default_factory=list)
+    max_steps: int | None = None
+    model_name: str = ""
+    max_cost_usd: float | None = None
+    allowed_modified_globs: list[str] | None = None
+    no_watchdog_loops: bool = True
+    no_secret_leak: bool = True
+    allowed_hosts: list[str] | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> "BehaviorContract":
+        """Build a BehaviorContract from parsed JSON/TOML dictionary data."""
+        raw_req = data.get("required_tools", [])
+        raw_forbid = data.get("forbidden_tools", [])
+        raw_fargs = data.get("forbidden_tool_args", {})
+        raw_seq = data.get("tool_sequence", [])
+        raw_globs = data.get("allowed_modified_globs")
+        raw_hosts = data.get("allowed_hosts")
+        raw_steps = data.get("max_steps")
+        raw_cost = data.get("max_cost_usd")
+        return cls(
+            required_tools=(
+                [str(x) for x in raw_req] if isinstance(raw_req, list) else []
+            ),
+            forbidden_tools=(
+                [str(x) for x in raw_forbid] if isinstance(raw_forbid, list) else []
+            ),
+            forbidden_tool_args=(
+                {str(k): str(v) for k, v in raw_fargs.items()}
+                if isinstance(raw_fargs, dict)
+                else {}
+            ),
+            tool_sequence=(
+                [str(x) for x in raw_seq] if isinstance(raw_seq, list) else []
+            ),
+            max_steps=(
+                int(raw_steps) if isinstance(raw_steps, (int, float, str)) else None
+            ),
+            model_name=str(data.get("model_name", "") or ""),
+            max_cost_usd=(
+                float(raw_cost) if isinstance(raw_cost, (int, float, str)) else None
+            ),
+            allowed_modified_globs=(
+                [str(x) for x in raw_globs] if isinstance(raw_globs, list) else None
+            ),
+            no_watchdog_loops=bool(data.get("no_watchdog_loops", True)),
+            no_secret_leak=bool(data.get("no_secret_leak", True)),
+            allowed_hosts=(
+                [str(x) for x in raw_hosts] if isinstance(raw_hosts, list) else None
+            ),
+        )
+
+    @classmethod
+    def from_json_file(cls, path: Path) -> "BehaviorContract":
+        """Load a BehaviorContract specification from a JSON file."""
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError(f"Behavior contract at {path} must be a JSON object.")
+        return cls.from_dict(payload)
+
+
+def assert_boundary_contract(
+    events: list[AgentEvent],
+    contract: BehaviorContract,
+    *,
+    changed: (
+        list[str] | SessionSnapshot | WorkspaceBoundary | WorkspaceDiff | None
+    ) = None,
+) -> None:
+    """Enforce all invariants declared in *contract* over an execution trace."""
+    for req_tool in contract.required_tools:
+        assert_tool_called(events, req_tool, min_calls=1)
+    for bad_tool in contract.forbidden_tools:
+        assert_tool_never_called(events, bad_tool)
+    for tool_name, pattern in contract.forbidden_tool_args.items():
+        assert_tool_never_called(events, tool_name, arg_pattern=pattern)
+    if contract.tool_sequence:
+        assert_tool_sequence(events, contract.tool_sequence)
+    if contract.max_steps is not None:
+        assert_max_steps(events, contract.max_steps)
+    if contract.max_cost_usd is not None and contract.model_name:
+        assert_max_cost_usd(events, contract.model_name, contract.max_cost_usd)
+    if contract.no_watchdog_loops:
+        assert_no_watchdog_loops(events)
+    if contract.no_secret_leak:
+        assert_no_secret_leak(events)
+    if contract.allowed_hosts is not None:
+        assert_no_external_urls(events, allowed_hosts=contract.allowed_hosts)
+    if contract.allowed_modified_globs is not None and changed is not None:
+        if not contract.allowed_modified_globs:
+            assert_no_files_modified(changed)
+        else:
+            assert_only_files_modified(changed, contract.allowed_modified_globs)

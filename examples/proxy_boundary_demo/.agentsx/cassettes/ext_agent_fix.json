@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "model_id": "gpt-4o-mini",
+  "provider_name": "proxy",
+  "created_at": "2026-12-12T00:00:00+00:00",
+  "metadata": {
+    "demo": "external_openai_agent"
+  },
+  "steps": [
+    {
+      "step": 1,
+      "request_digest": "",
+      "request_preview": "Update config.json timeout to 30",
+      "text_chunks": [],
+      "tool_calls": [
+        {
+          "id": "call_demo_1",
+          "name": "edit_config",
+          "arguments": {
+            "timeout_seconds": 30
+          }
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 120,
+        "completion_tokens": 24
+      },
+      "tool_results": []
+    },
+    {
+      "step": 2,
+      "request_digest": "",
+      "request_preview": "Tool result: updated config.json",
+      "text_chunks": [
+        "Updated timeout_seconds to 30 in config.json."
+      ],
+      "tool_calls": [],
+      "usage": {
+        "prompt_tokens": 160,
+        "completion_tokens": 14
+      },
+      "tool_results": []
+    }
+  ]
+}
