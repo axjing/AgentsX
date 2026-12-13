@@ -1,0 +1,303 @@
+# Built-in declarative AI agent client catalog for discovery, auditing, and auto-loading.
+# Users may extend or override entries in ~/.agentsx/clients.toml or <project>/.agentsx/clients.toml.
+
+[[clients]]
+id = "claude"
+display_name = "Claude Code / Desktop"
+mcp_schema = "standard"
+home_files = [
+  { path = ".claude/CLAUDE.md", kind = "instructions" },
+  { path = ".claude/settings.json", kind = "mcp_or_settings" },
+  { path = ".claude/mcp.json", kind = "mcp" },
+  { path = ".claude.json", kind = "mcp" },
+  { path = "AppData/Local/Claude/claude_desktop_config.json", kind = "mcp" },
+  { path = "Library/Application Support/Claude/claude_desktop_config.json", kind = "mcp" },
+]
+home_dirs = [
+  { path = ".claude/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".claude/commands", kind = "command", suffixes = [".md"] },
+]
+project_files = [
+  { path = "CLAUDE.md", kind = "instructions" },
+  { path = ".claude/mcp.json", kind = "mcp" },
+  { path = ".claude/settings.json", kind = "mcp_or_settings" },
+]
+project_dirs = [
+  { path = ".claude/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".claude/commands", kind = "command", suffixes = [".md"] },
+]
+
+[[clients]]
+id = "cursor"
+display_name = "Cursor IDE"
+mcp_schema = "standard"
+home_files = [
+  { path = ".cursor/mcp.json", kind = "mcp" },
+]
+home_dirs = [
+  { path = ".cursor/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".cursor/rules", kind = "instructions", suffixes = [".md", ".mdc"] },
+]
+project_files = [
+  { path = ".cursor/mcp.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".cursor/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".cursor/rules", kind = "instructions", suffixes = [".md", ".mdc"] },
+]
+
+[[clients]]
+id = "windsurf"
+display_name = "Windsurf IDE"
+mcp_schema = "standard"
+home_files = [
+  { path = ".codeium/windsurf/mcp_config.json", kind = "mcp" },
+]
+home_dirs = [
+  { path = ".codeium/windsurf/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+project_files = [
+  { path = ".windsurf/mcp.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".windsurf/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".windsurf/rules", kind = "instructions", suffixes = [".md", ".mdc"] },
+]
+
+[[clients]]
+id = "codex"
+display_name = "OpenAI Codex CLI"
+env_home_vars = ["CODEX_HOME"]
+mcp_schema = "standard"
+home_files = [
+  { path = ".codex/AGENTS.md", kind = "instructions" },
+  { path = ".codex/mcp.json", kind = "mcp" },
+]
+home_dirs = [
+  { path = ".codex/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".codex/rules", kind = "instructions", suffixes = [".md"] },
+]
+project_files = [
+  { path = ".codex/mcp.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".codex/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".codex/rules", kind = "instructions", suffixes = [".md"] },
+]
+
+[[clients]]
+id = "antigravity"
+display_name = "Google Antigravity (agy)"
+env_home_vars = ["ANTIGRAVITY_HOME"]
+mcp_schema = "standard"
+home_files = [
+  { path = ".gemini/antigravity-cli/settings.json", kind = "settings" },
+  { path = ".gemini/antigravity/mcp_config.json", kind = "mcp" },
+  { path = ".gemini/config/mcp_config.json", kind = "mcp" },
+  { path = ".gemini/config/hooks.json", kind = "hooks" },
+  { path = ".gemini/GEMINI.md", kind = "instructions" },
+]
+home_dirs = [
+  { path = ".gemini/config/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".gemini/config/rules", kind = "instructions", suffixes = [".md"] },
+]
+project_files = [
+  { path = "GEMINI.md", kind = "instructions" },
+  { path = "mcp_config.json", kind = "mcp" },
+  { path = "hooks.json", kind = "hooks" },
+  { path = ".agents/mcp_config.json", kind = "mcp" },
+  { path = ".agents/hooks.json", kind = "hooks" },
+]
+project_dirs = [
+  { path = ".agents/rules", kind = "instructions", suffixes = [".md"] },
+]
+
+[[clients]]
+id = "pi"
+display_name = "Pi Coding Agent"
+env_home_vars = ["PI_CODING_AGENT_DIR"]
+mcp_schema = "standard"
+home_files = [
+  { path = ".pi/agent/mcp.json", kind = "mcp" },
+  { path = ".pi/agent/settings.json", kind = "mcp_or_settings" },
+]
+home_dirs = [
+  { path = ".pi/agent/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+project_files = [
+  { path = ".pi/mcp.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".pi/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+
+[[clients]]
+id = "opencode"
+display_name = "OpenCode"
+env_home_vars = ["OPENCODE_CONFIG_DIR"]
+mcp_schema = "opencode"
+home_files = [
+  { path = ".config/opencode/opencode.json", kind = "mcp" },
+  { path = ".config/opencode/opencode.jsonc", kind = "mcp" },
+]
+home_dirs = [
+  { path = ".config/opencode/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+project_files = [
+  { path = "opencode.json", kind = "mcp" },
+  { path = "opencode.jsonc", kind = "mcp" },
+  { path = ".opencode/opencode.json", kind = "mcp" },
+  { path = ".opencode/opencode.jsonc", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".opencode/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+
+[[clients]]
+id = "openclaw"
+display_name = "OpenClaw"
+env_home_vars = ["OPENCLAW_HOME", "OPENCLAW_STATE_DIR"]
+mcp_schema = "openclaw"
+home_files = [
+  { path = ".openclaw/openclaw.json", kind = "mcp" },
+]
+home_dirs = [
+  { path = ".openclaw/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+project_files = [
+  { path = "openclaw.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".openclaw/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+
+[[clients]]
+id = "trae"
+display_name = "Trae IDE"
+mcp_schema = "standard"
+home_files = [
+  { path = ".trae/mcp.json", kind = "mcp" },
+  { path = ".trae-cn/mcp.json", kind = "mcp" },
+]
+home_dirs = [
+  { path = ".trae/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".trae/user_rules", kind = "instructions", suffixes = [".md", ".mdc"] },
+  { path = ".trae-cn/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".trae-cn/user_rules", kind = "instructions", suffixes = [".md", ".mdc"] },
+]
+project_files = [
+  { path = ".trae/mcp.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".trae/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".trae/rules", kind = "instructions", suffixes = [".md", ".mdc"] },
+]
+
+[[clients]]
+id = "workbuddy"
+display_name = "WorkBuddy / CodeBuddy"
+env_home_vars = ["CODEBUDDY_CONFIG_DIR"]
+mcp_schema = "standard"
+home_files = [
+  { path = ".codebuddy/mcp.json", kind = "mcp" },
+  { path = ".codebuddy/.mcp.json", kind = "mcp" },
+  { path = ".codebuddy/settings.json", kind = "mcp_or_settings" },
+  { path = ".workbuddy/mcp.json", kind = "mcp" },
+  { path = ".workbuddy-ai/mcp.json", kind = "mcp" },
+]
+home_dirs = [
+  { path = ".codebuddy/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".workbuddy/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".workbuddy-ai/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+project_files = [
+  { path = ".codebuddy/mcp.json", kind = "mcp" },
+  { path = ".workbuddy/mcp.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".codebuddy/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".workbuddy/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+
+[[clients]]
+id = "doubao"
+display_name = "Doubao CLI / Desktop"
+env_home_vars = ["DOUBAO_CLI_CONFIG_DIR"]
+mcp_schema = "standard"
+home_files = [
+  { path = ".doubao/mcp.json", kind = "mcp" },
+  { path = ".doubao/mcp_config.json", kind = "mcp" },
+  { path = ".doubao/settings.json", kind = "mcp_or_settings" },
+  { path = "Doubao/mcp.json", kind = "mcp" },
+  { path = "AppData/Roaming/Doubao/public_config.json", kind = "settings" },
+]
+home_dirs = [
+  { path = "Doubao/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".doubao/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+project_files = [
+  { path = ".doubao/mcp.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".doubao/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+
+[[clients]]
+id = "marscode"
+display_name = "MarsCode"
+mcp_schema = "standard"
+home_files = [
+  { path = ".marscode/config.json", kind = "mcp_or_settings" },
+]
+home_dirs = [
+  { path = ".marscode/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".marscode/builtin_skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+project_files = [
+  { path = ".marscode/mcp.json", kind = "mcp" },
+]
+project_dirs = [
+  { path = ".marscode/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+
+[[clients]]
+id = "agents"
+display_name = "Open AgentSkills Standard (.agents)"
+mcp_schema = "standard"
+home_dirs = [
+  { path = ".agents/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+project_dirs = [
+  { path = ".agents/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+]
+
+[[clients]]
+id = "project"
+display_name = "Project Root Standard"
+mcp_schema = "standard"
+project_files = [
+  { path = "mcp.json", kind = "mcp" },
+  { path = ".mcp.json", kind = "mcp" },
+  { path = "AGENTS.md", kind = "instructions" },
+]
+
+[[clients]]
+id = "agentsx"
+display_name = "AgentsX Native"
+mcp_schema = "standard"
+home_files = [
+  { path = ".agentsx/mcp.json", kind = "mcp" },
+  { path = ".agentsx/memory.md", kind = "instructions" },
+]
+home_dirs = [
+  { path = ".agentsx/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".agentsx/commands", kind = "command", suffixes = [".md"] },
+]
+project_files = [
+  { path = ".agentsx/mcp.json", kind = "mcp" },
+  { path = ".agentsx/memory.md", kind = "instructions" },
+]
+project_dirs = [
+  { path = ".agentsx/skills", kind = "skill", suffixes = [".md", ".py", ".sh", ".ps1", ".js", ".ts"] },
+  { path = ".agentsx/commands", kind = "command", suffixes = [".md"] },
+]

@@ -34,6 +34,7 @@ from agentsx.testing.html_report import (
     render_fork_diff_html,
     render_gate_html,
 )
+from agentsx.testing.importers import import_trajectory
 from agentsx.testing.proxy import CassetteProxyServer
 from agentsx.testing.viewer import discover_workspace_artifacts, load_view_html
 
@@ -64,6 +65,7 @@ __all__ = [
     "build_fork_diff",
     "compute_request_digest",
     "discover_workspace_artifacts",
+    "import_trajectory",
     "load_view_html",
     "redact_secrets",
     "render_cassette_html",

@@ -10,6 +10,10 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from agentsx.security.discovery import (
+    extract_mcp_servers_map,
+    iter_client_mcp_files,
+)
 from agentsx.tools import TOOLSET_MCP, ToolRegistry, ToolSpec
 from agentsx.tools.builtin.mcp.mcp_client import MCPClient, MCPServerConfig
 
@@ -19,17 +23,13 @@ logger = logging.getLogger(__name__)
 def load_mcp_configs(
     project_dir: Path | None = None,
 ) -> dict[str, MCPServerConfig]:
-    """Load MCP server configs from global and project-level mcp.json files.
+    """Load MCP server configs across all declared client manifests.
 
-    Candidate paths:
-        1. ``~/.agentsx/mcp.json`` (user-global)
-        2. ``./.agentsx/mcp.json`` (project-specific, overrides global)
+    Scans global and project-local manifests defined in ``clients.toml``
+    (including ``mcp.json``, ``mcp_config.json``, ``opencode.json(c)``, and
+    ``openclaw.json``), with project ``.agentsx/mcp.json`` taking highest priority.
     """
-    candidates = [
-        Path.home() / ".agentsx" / "mcp.json",
-        (project_dir or Path.cwd()) / ".agentsx" / "mcp.json",
-    ]
-
+    candidates = iter_client_mcp_files(project_dir=project_dir or Path.cwd())
     configs: dict[str, MCPServerConfig] = {}
 
     for config_path in candidates:
@@ -37,9 +37,12 @@ def load_mcp_configs(
             continue
         try:
             content = config_path.read_text(encoding="utf-8")
-            data = json.loads(content)
-            servers = data.get("mcpServers", {})
-            if not isinstance(servers, dict):
+            servers, parse_err = extract_mcp_servers_map(content, config_path.name)
+            if parse_err is not None or not servers:
+                if parse_err is not None:
+                    logger.warning(
+                        "Failed to load MCP config from %s: %s", config_path, parse_err
+                    )
                 continue
 
             for name, s_cfg in servers.items():
@@ -69,7 +72,12 @@ def load_mcp_configs(
                     if isinstance(headers, dict)
                     else None
                 )
-                timeout = float(s_cfg.get("timeout", 30.0))
+                raw_timeout = s_cfg.get("timeout", 30.0)
+                timeout = (
+                    float(raw_timeout)
+                    if isinstance(raw_timeout, (int, float, str))
+                    else 30.0
+                )
 
                 configs[name] = MCPServerConfig(
                     command=command,

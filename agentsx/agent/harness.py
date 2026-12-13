@@ -32,6 +32,7 @@ from agentsx.protocol.events import (
 )
 from agentsx.protocol.messages import AgentMessage, MessageRole
 from agentsx.provider import Provider, estimate_cost_usd
+from agentsx.security.discovery import iter_client_instruction_files
 from agentsx.security.policy import ExecutionPolicy
 from agentsx.session.protocol import SessionBackend
 from agentsx.session.snapshot import SessionSnapshot
@@ -139,13 +140,14 @@ class AgentHarness:
 
     @staticmethod
     def _load_persistent_memory(workspace_root: Path | None = None) -> str:
-        """Load project instructions and persistent memory files."""
+        """Load project instructions, ecosystem rules, and persistent memory files."""
         root = workspace_root or Path.cwd()
         candidates = [
             (root / "AGENTS.md", "Project Agent Instructions (AGENTS.md)"),
             (root / "CLAUDE.md", "Project Instructions (CLAUDE.md)"),
             (root / ".agentsx" / "memory.md", "Project Memory & Learned Rules"),
             (Path.home() / ".agentsx" / "memory.md", "Global Learned Rules"),
+            *iter_client_instruction_files(root),
         ]
         snippets: list[str] = []
         seen_files: set[Path] = set()

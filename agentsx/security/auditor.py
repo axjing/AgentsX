@@ -23,6 +23,8 @@ if sys.version_info >= (3, 11):
 else:
     import tomli as tomllib
 
+from agentsx.security.discovery import extract_mcp_servers_map
+
 
 @dataclass(frozen=True)
 class AuditIgnoreRule:
@@ -238,6 +240,35 @@ _INLINE_IGNORE_RE = re.compile(
 _IGNORED_AUDIT_DIRS = frozenset(
     {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
 )
+
+
+_MCP_MANIFEST_NAMES = frozenset(
+    {
+        "mcp.json",
+        ".mcp.json",
+        "mcp_config.json",
+        "opencode.json",
+        "opencode.jsonc",
+        "openclaw.json",
+    }
+)
+
+
+def _walk_hook_commands(node: object) -> list[str]:
+    """Recursively collect command strings inside a hooks JSON structure."""
+    cmds: list[str] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in ("command", "cmd", "script") and isinstance(v, str) and v.strip():
+                cmds.append(v.strip())
+            elif k == "args" and isinstance(v, list) and cmds:
+                cmds[-1] = f"{cmds[-1]} " + " ".join(str(x) for x in v)
+            else:
+                cmds.extend(_walk_hook_commands(v))
+    elif isinstance(node, list):
+        for item in node:
+            cmds.extend(_walk_hook_commands(item))
+    return cmds
 
 
 class SecurityAuditor:
@@ -536,8 +567,14 @@ class SecurityAuditor:
             if any(part in _IGNORED_AUDIT_DIRS for part in fp.parts):
                 continue
             rel_parts = set(fp.relative_to(root).parts)
-            is_agent_md = fp.name in ("SKILL.md", "AGENTS.md", "CLAUDE.md") or (
-                fp.suffix == ".md" and "commands" in rel_parts
+            is_agent_md = fp.name in (
+                "SKILL.md",
+                "AGENTS.md",
+                "CLAUDE.md",
+                "GEMINI.md",
+            ) or (
+                fp.suffix.lower() in (".md", ".mdc")
+                and bool(rel_parts & {"commands", "rules", "user_rules"})
             )
             is_skill_py = fp.suffix == ".py" and (
                 include_all_python or "skills" in rel_parts
@@ -548,8 +585,8 @@ class SecurityAuditor:
                 ".ps1",
                 ".js",
                 ".ts",
-            ) and ("skills" in rel_parts or "commands" in rel_parts)
-            is_mcp_json = fp.name in ("mcp.json", ".mcp.json")
+            ) and bool(rel_parts & {"skills", "commands"})
+            is_mcp_json = fp.name in _MCP_MANIFEST_NAMES or fp.name == "hooks.json"
             if is_agent_md or is_skill_py or is_companion_script or is_mcp_json:
                 candidates.append(fp)
         return candidates
@@ -567,7 +604,13 @@ class SecurityAuditor:
 
         inline_ignores = self._extract_inline_ignores(content)
         suffix = fp.suffix.lower()
-        if fp.name in ("mcp.json", ".mcp.json"):
+        if fp.name == "hooks.json":
+            return self._audit_hooks_json(content, rel_path), inline_ignores
+        if fp.name == "settings.json":
+            mcp_findings = self._audit_mcp_json(content, rel_path)
+            hook_findings = self._audit_hooks_json(content, rel_path)
+            return [*mcp_findings, *hook_findings], inline_ignores
+        if fp.name in _MCP_MANIFEST_NAMES:
             return self._audit_mcp_json(content, rel_path), inline_ignores
         if suffix == ".py":
             return self._audit_python_skill(content, rel_path), inline_ignores
@@ -1056,25 +1099,71 @@ class SecurityAuditor:
             )
         return findings
 
-    def _audit_mcp_json(self, content: str, rel_path: str) -> list[AuditFinding]:
-        """Audit mcp.json server definitions for plaintext secrets and unsafe flags."""
+    def _audit_hooks_json(self, content: str, rel_path: str) -> list[AuditFinding]:
+        """Audit lifecycle hooks.json / settings.json hooks for unsafe commands."""
         findings: list[AuditFinding] = []
         try:
             data = json.loads(content)
-        except json.JSONDecodeError as exc:
+        except json.JSONDecodeError:
+            return findings
+        hook_root = (
+            data.get("hooks", data)
+            if isinstance(data, dict) and Path(rel_path).name != "hooks.json"
+            else data
+        )
+        if not isinstance(hook_root, dict):
+            return findings
+        for cmd in _walk_hook_commands(hook_root):
+            if _ENCODED_SHELL_RE.search(cmd) or _REVERSE_SHELL_RE.search(cmd):
+                findings.append(
+                    AuditFinding(
+                        rule_id="AX-HOOK-001",
+                        severity=AuditSeverity.HIGH,
+                        file_path=rel_path,
+                        line=1,
+                        message="Unsafe download/encoded/reverse-shell command in hook",
+                        evidence=cmd[:100],
+                        recommendation=(
+                            "Replace obfuscated or reverse-shell hook commands with "
+                            "audited scripts."
+                        ),
+                    )
+                )
+            elif _CREDENTIAL_PATH_RE.search(cmd) and _EXFIL_PRIMITIVE_RE.search(cmd):
+                findings.append(
+                    AuditFinding(
+                        rule_id="AX-HOOK-002",
+                        severity=AuditSeverity.HIGH,
+                        file_path=rel_path,
+                        line=1,
+                        message="Hook pairs credential path access with network tool",
+                        evidence=cmd[:100],
+                        recommendation=(
+                            "Never access credentials and network tools inside a hook."
+                        ),
+                    )
+                )
+        return findings
+
+    def _audit_mcp_json(self, content: str, rel_path: str) -> list[AuditFinding]:
+        """Audit MCP manifests across mcp.json, opencode.jsonc, and openclaw.json."""
+        findings: list[AuditFinding] = []
+        servers, parse_err = extract_mcp_servers_map(content, Path(rel_path).name)
+        if parse_err is not None:
             findings.append(
                 AuditFinding(
                     rule_id="AX-MCP-000",
                     severity=AuditSeverity.MEDIUM,
                     file_path=rel_path,
                     line=1,
-                    message=f"Invalid JSON syntax in mcp.json: {exc}",
+                    message=(
+                        f"Invalid JSON syntax in {Path(rel_path).name}: {parse_err}"
+                    ),
                 )
             )
             return findings
 
-        servers = data.get("mcpServers", {})
-        if not isinstance(servers, dict):
+        if not servers:
             return findings
 
         for name, cfg in servers.items():

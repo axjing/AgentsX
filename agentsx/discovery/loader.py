@@ -11,6 +11,10 @@ from typing import Any
 
 from agentsx.config import get_settings
 from agentsx.discovery.models import CommandArg, DiscoveredCommand, DiscoveredSkill
+from agentsx.security.discovery import (
+    iter_client_command_dirs,
+    iter_client_skill_dirs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +218,7 @@ def scan_skills(base_dir: Path) -> list[DiscoveredSkill]:
 
     skills: list[DiscoveredSkill] = []
     for entry in sorted(base_dir.iterdir()):
-        if not entry.is_dir():
+        if not entry.is_dir() or entry.name.startswith("."):
             continue
         skill_file = entry / "SKILL.md"
         if not skill_file.is_file():
@@ -270,21 +274,15 @@ def discover_commands(project_dir: Path | None = None) -> list[DiscoveredCommand
     proj_root = project_dir or Path.cwd()
     candidate_dirs: list[Path] = []
     if settings.discovery_dir:
-        candidate_dirs.append(Path(settings.discovery_dir) / "commands")
-    else:
-        home = Path.home()
         candidate_dirs.extend(
             [
-                home / ".claude" / "commands",
-                home / ".agentsx" / "commands",
+                Path(settings.discovery_dir) / "commands",
+                proj_root / ".claude" / "commands",
+                proj_root / ".agentsx" / "commands",
             ]
         )
-    candidate_dirs.extend(
-        [
-            proj_root / ".claude" / "commands",
-            proj_root / ".agentsx" / "commands",
-        ]
-    )
+    else:
+        candidate_dirs.extend(iter_client_command_dirs(project_dir=proj_root))
 
     merged: dict[str, DiscoveredCommand] = {}
     for cmd_dir in candidate_dirs:
@@ -308,23 +306,16 @@ def discover_skills(project_dir: Path | None = None) -> list[DiscoveredSkill]:
     proj_root = project_dir or Path.cwd()
     candidate_dirs: list[Path] = []
     if settings.discovery_dir:
-        candidate_dirs.append(Path(settings.discovery_dir) / "skills")
-    else:
-        home = Path.home()
         candidate_dirs.extend(
             [
-                home / ".agents" / "skills",
-                home / ".claude" / "skills",
-                home / ".agentsx" / "skills",
+                Path(settings.discovery_dir) / "skills",
+                proj_root / ".agents" / "skills",
+                proj_root / ".claude" / "skills",
+                proj_root / ".agentsx" / "skills",
             ]
         )
-    candidate_dirs.extend(
-        [
-            proj_root / ".agents" / "skills",
-            proj_root / ".claude" / "skills",
-            proj_root / ".agentsx" / "skills",
-        ]
-    )
+    else:
+        candidate_dirs.extend(iter_client_skill_dirs(project_dir=proj_root))
 
     merged: dict[str, DiscoveredSkill] = {}
     for skill_dir in candidate_dirs:

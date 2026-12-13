@@ -17,6 +17,42 @@ from agentsx.testing.cassette import (
 )
 
 
+def _detect_protocol(path_only: str) -> str:
+    """Identify LLM wire protocol family from HTTP request path."""
+    if path_only.endswith("/messages"):
+        return "anthropic"
+    if path_only.endswith("/responses"):
+        return "openai_responses"
+    if ":generateContent" in path_only or ":streamGenerateContent" in path_only:
+        return "gemini"
+    return "openai_chat"
+
+
+def _extract_gemini_model(path_only: str) -> str:
+    """Extract model identifier from ``.../models/<id>:generateContent``."""
+    marker = "/models/"
+    if marker not in path_only:
+        return ""
+    tail = path_only.split(marker, 1)[1]
+    return tail.split(":", 1)[0].strip()
+
+
+def _extract_gemini_preview(raw_contents: object) -> str:
+    """Extract sanitized text preview from Gemini ``contents`` payload."""
+    if not isinstance(raw_contents, list) or not raw_contents:
+        return ""
+    last = raw_contents[-1]
+    if not isinstance(last, dict):
+        return ""
+    parts = last.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    texts = [
+        str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")
+    ]
+    return redact_secrets(" ".join(" ".join(texts).split()))[:160]
+
+
 class CassetteProxyServer:
     """Zero-dependency HTTP record & offline-replay proxy for external AI agents.
 
@@ -204,15 +240,19 @@ class CassetteProxyServer:
         body: bytes,
         writer: asyncio.StreamWriter,
     ) -> None:
-        """Serve synthetic OpenAI/Anthropic HTTP JSON or SSE from saved cassette."""
+        """Serve synthetic OpenAI/Anthropic/Gemini HTTP JSON or SSE from cassette."""
         path_only = path.split("?", 1)[0]
-        is_anthropic = path_only.endswith("/messages")
-        is_responses = path_only.endswith("/responses")
+        proto = _detect_protocol(path_only)
         req_json = _safe_json_dict(body) or {}
-        is_stream = bool(req_json.get("stream"))
-        raw_prompt = (
-            req_json.get("input") if is_responses else req_json.get("messages", [])
+        is_stream = bool(req_json.get("stream")) or (
+            proto == "gemini" and ":streamGenerateContent" in path_only
         )
+        if proto == "openai_responses":
+            raw_prompt: object = req_json.get("input")
+        elif proto == "gemini":
+            raw_prompt = req_json.get("contents", [])
+        else:
+            raw_prompt = req_json.get("messages", [])
         digest = hashlib.sha256(
             json.dumps(raw_prompt, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
@@ -241,14 +281,16 @@ class CassetteProxyServer:
                 return
 
             model = str(
-                req_json.get("model") or self._cassette.model_id or "agentsx-replay"
+                req_json.get("model")
+                or _extract_gemini_model(path_only)
+                or self._cassette.model_id
+                or "agentsx-replay"
             )
             if is_stream:
                 sse_bytes = _build_replay_sse(
                     step,
                     model=model,
-                    is_anthropic=is_anthropic,
-                    is_responses=is_responses,
+                    protocol=proto,
                 )
                 await self._write_response_head(
                     writer,
@@ -267,8 +309,7 @@ class CassetteProxyServer:
                 json_bytes = _build_replay_json(
                     step,
                     model=model,
-                    is_anthropic=is_anthropic,
-                    is_responses=is_responses,
+                    protocol=proto,
                 )
                 await self._write_response_head(
                     writer,
@@ -320,8 +361,16 @@ class CassetteProxyServer:
         target_url = _build_target_url(self._upstream, path)
         req_json = _safe_json_dict(body)
         path_only = path.split("?", 1)[0]
-        is_chat = path_only.endswith(("/chat/completions", "/messages", "/responses"))
-        is_stream = bool(req_json.get("stream")) if req_json is not None else False
+        is_gemini = (
+            ":generateContent" in path_only or ":streamGenerateContent" in path_only
+        )
+        is_chat = (
+            path_only.endswith(("/chat/completions", "/messages", "/responses"))
+            or is_gemini
+        )
+        is_stream = (
+            bool(req_json.get("stream")) if req_json is not None else False
+        ) or (is_gemini and ":streamGenerateContent" in path_only)
 
         try:
             if is_stream:
@@ -414,40 +463,53 @@ class CassetteProxyServer:
         is_stream: bool,
     ) -> None:
         path_only = path.split("?", 1)[0]
-        is_anthropic = path_only.endswith("/messages")
-        is_responses = path_only.endswith("/responses")
-        req_model = str(req_json.get("model", "") or self._cassette.model_id)
+        proto = _detect_protocol(path_only)
+        req_model = str(
+            req_json.get("model")
+            or _extract_gemini_model(path_only)
+            or self._cassette.model_id
+        )
         if req_model and req_model != "unknown":
             self._cassette.model_id = req_model
-        self._cassette.provider_name = "anthropic" if is_anthropic else "openai"
-
-        raw_prompt_payload = (
-            req_json.get("input") if is_responses else req_json.get("messages", [])
+        self._cassette.provider_name = (
+            "anthropic"
+            if proto == "anthropic"
+            else ("gemini" if proto == "gemini" else "openai")
         )
+
+        if proto == "openai_responses":
+            raw_prompt_payload: object = req_json.get("input")
+            preview = _extract_responses_preview(raw_prompt_payload)
+        elif proto == "gemini":
+            raw_prompt_payload = req_json.get("contents", [])
+            preview = _extract_gemini_preview(raw_prompt_payload)
+        else:
+            raw_prompt_payload = req_json.get("messages", [])
+            preview = _extract_last_msg_preview(raw_prompt_payload)
+
         digest = hashlib.sha256(
             json.dumps(raw_prompt_payload, sort_keys=True, ensure_ascii=False).encode(
                 "utf-8"
             )
         ).hexdigest()
-        preview = (
-            _extract_responses_preview(raw_prompt_payload)
-            if is_responses
-            else _extract_last_msg_preview(raw_prompt_payload)
-        )
 
         if is_stream:
-            if is_anthropic:
+            if proto == "anthropic":
                 text, tool_calls, usage = _parse_anthropic_sse(resp_bytes)
-            elif is_responses:
+            elif proto == "openai_responses":
                 text, tool_calls, usage = _parse_openai_responses_sse(resp_bytes)
+            elif proto == "gemini":
+                text, tool_calls, usage = _parse_gemini_sse(resp_bytes)
             else:
                 text, tool_calls, usage = _parse_openai_sse(resp_bytes)
         else:
             resp_json = _safe_json_dict(resp_bytes) or {}
-            if is_anthropic:
+            if proto == "anthropic":
                 text, tool_calls, usage = _parse_anthropic_json(resp_json)
-            elif is_responses:
+            elif proto == "openai_responses":
                 text, tool_calls, usage = _parse_openai_responses_json(resp_json)
+            elif proto == "gemini":
+                text, tool_calls, usage = _parse_gemini_json(resp_json)
             else:
                 text, tool_calls, usage = _parse_openai_json(resp_json)
 
@@ -830,12 +892,68 @@ def _parse_anthropic_sse(
     return "".join(texts), tool_calls, usage
 
 
+def _parse_gemini_json(
+    data: dict[str, object],
+) -> tuple[str, list[dict[str, object]], dict[str, int] | None]:
+    texts: list[str] = []
+    tool_calls: list[dict[str, object]] = []
+    candidates = data.get("candidates")
+    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+        content = candidates[0].get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if isinstance(parts, list):
+            for idx, part in enumerate(parts, start=1):
+                if not isinstance(part, dict):
+                    continue
+                if part.get("text"):
+                    texts.append(str(part["text"]))
+                fc = part.get("functionCall")
+                if isinstance(fc, dict):
+                    tool_calls.append(
+                        {
+                            "id": f"gemini_tc_{idx}",
+                            "name": str(fc.get("name", "")),
+                            "arguments": _safe_json_args(fc.get("args")),
+                        }
+                    )
+    raw_usage = data.get("usageMetadata")
+    usage: dict[str, int] | None = None
+    if isinstance(raw_usage, dict):
+        usage = {
+            "prompt_tokens": int(str(raw_usage.get("promptTokenCount", 0) or 0)),
+            "completion_tokens": int(
+                str(raw_usage.get("candidatesTokenCount", 0) or 0)
+            ),
+        }
+    return "".join(texts), tool_calls, usage
+
+
+def _parse_gemini_sse(
+    raw: bytes,
+) -> tuple[str, list[dict[str, object]], dict[str, int] | None]:
+    texts: list[str] = []
+    tool_calls: list[dict[str, object]] = []
+    usage: dict[str, int] | None = None
+    events = _iter_sse_json_events(raw)
+    if not events:
+        single = _safe_json_dict(raw)
+        if single is not None:
+            return _parse_gemini_json(single)
+    for ev in events:
+        t, tcs, u = _parse_gemini_json(ev)
+        if t:
+            texts.append(t)
+        tool_calls.extend(tcs)
+        if u is not None:
+            usage = u
+    return "".join(texts), tool_calls, usage
+
+
 def _build_replay_json(
     step: CassetteStep,
     *,
     model: str,
-    is_anthropic: bool,
-    is_responses: bool,
+    protocol: str,
 ) -> bytes:
     """Serialize a recorded CassetteStep into an HTTP JSON response body."""
     text = "".join(step.text_chunks)
@@ -843,7 +961,37 @@ def _build_replay_json(
     in_tok = int(usage.get("prompt_tokens", 0))
     out_tok = int(usage.get("completion_tokens", 0))
 
-    if is_anthropic:
+    if protocol == "gemini":
+        parts: list[dict[str, object]] = []
+        if text:
+            parts.append({"text": text})
+        for tc in step.tool_calls:
+            parts.append(
+                {
+                    "functionCall": {
+                        "name": str(tc.get("name", "")),
+                        "args": tc.get("arguments")
+                        if isinstance(tc.get("arguments"), dict)
+                        else {},
+                    }
+                }
+            )
+        gem_payload: dict[str, object] = {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": parts},
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": in_tok,
+                "candidatesTokenCount": out_tok,
+                "totalTokenCount": in_tok + out_tok,
+            },
+        }
+        return json.dumps(gem_payload, ensure_ascii=False).encode("utf-8")
+
+    if protocol == "anthropic":
         blocks: list[dict[str, object]] = []
         if text:
             blocks.append({"type": "text", "text": text})
@@ -869,7 +1017,7 @@ def _build_replay_json(
         }
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    if is_responses:
+    if protocol == "openai_responses":
         output_items: list[dict[str, object]] = []
         if text:
             output_items.append(
@@ -945,8 +1093,7 @@ def _build_replay_sse(
     step: CassetteStep,
     *,
     model: str,
-    is_anthropic: bool,
-    is_responses: bool,
+    protocol: str,
 ) -> bytes:
     """Serialize a recorded CassetteStep into an HTTP SSE stream payload."""
     text = "".join(step.text_chunks)
@@ -959,7 +1106,41 @@ def _build_replay_sse(
         prefix = f"event: {event}\n" if event else ""
         return f"{prefix}data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
-    if is_anthropic:
+    if protocol == "gemini":
+        gem_parts: list[dict[str, object]] = []
+        if text:
+            gem_parts.append({"text": text})
+        for tc in step.tool_calls:
+            gem_parts.append(
+                {
+                    "functionCall": {
+                        "name": str(tc.get("name", "")),
+                        "args": tc.get("arguments")
+                        if isinstance(tc.get("arguments"), dict)
+                        else {},
+                    }
+                }
+            )
+        frames.append(
+            _sse(
+                {
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": gem_parts},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": in_tok,
+                        "candidatesTokenCount": out_tok,
+                        "totalTokenCount": in_tok + out_tok,
+                    },
+                }
+            )
+        )
+        return "".join(frames).encode("utf-8")
+
+    if protocol == "anthropic":
         frames.append(
             _sse(
                 {
@@ -1059,7 +1240,7 @@ def _build_replay_sse(
         frames.append(_sse({"type": "message_stop"}, event="message_stop"))
         return "".join(frames).encode("utf-8")
 
-    if is_responses:
+    if protocol == "openai_responses":
         if text:
             frames.append(_sse({"type": "response.output_text.delta", "delta": text}))
         for idx, tc in enumerate(step.tool_calls, start=1):

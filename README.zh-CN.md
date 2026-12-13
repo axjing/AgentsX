@@ -83,18 +83,19 @@ async def test_external_agent_boundaries(agent_proxy, agent_workspace):
 也可以直接用 CLI 启动本地录制或离线重放代理：
 
 ```bash
-# 代理转发并录制 OpenAI / Anthropic / Responses 流量
+# 代理转发并录制 OpenAI / Anthropic / Gemini 流量
 uv run agentsx proxy --upstream https://api.openai.com/v1 --cassette .agentsx/cassettes/ext.json --port 8787
 
-# 完全离线重放同一个 Cassette（同时支持 JSON 与 SSE 流式响应）
+# 完全离线重放同一个 Cassette（同时支持 OpenAI/Responses/Anthropic/Gemini 的 JSON 与 SSE）
 uv run agentsx proxy --replay --cassette .agentsx/cassettes/ext.json --port 8787
 ```
 
-### 2. 第 `K` 步反事实分叉、OTLP 导入与离线可视化视图
+### 2. 第 `K` 步反事实分叉、通用轨迹导入与离线可视化视图
 
 ```bash
-# 将既有 OpenTelemetry (.otlp.json) Trace 导入转换为可回放 Cassette
+# 自动识别并导入 OTLP (.otlp.json)、Antigravity transcript.jsonl 或 Pi/OpenAI JSONL 日志
 uv run agentsx import-trace .agentsx/traces/sess.otlp.json --cassette .agentsx/cassettes/sess.json
+uv run agentsx import-trace ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl --cassette .agentsx/cassettes/agy.json
 
 # 使用 Stub 工具全离线回放 ($0)，或从第 3 步分叉切换其他模型并生成 HTML Diff
 uv run agentsx replay .agentsx/cassettes/fix_app.json --stub-tools --diff --html-out fork-diff.html
@@ -107,16 +108,18 @@ uv run agentsx view .agentsx/cassettes/fix_app.json --open
 ### 3. 供应链安全审计与 PR CI 门禁（`audit` + `gate` + SARIF）
 
 ```bash
-# 审计本地仓库或本机已安装的 Claude/Cursor/Codex/AgentsX 配置（100% 离线）
+# 审计本地仓库或自动发现本机 14 类智能体生态（Antigravity、Pi、OpenCode、OpenClaw、
+# Trae、WorkBuddy/CodeBuddy、Doubao、MarsCode、Claude、Cursor、Windsurf、Codex 等）
 uv run agentsx audit . --strict --sarif-out agentsx-audit.sarif
 uv run agentsx audit --installed --strict
+uv run agentsx audit --installed --client antigravity,pi,opencode --strict
 uv run agentsx audit . --lock && uv run agentsx audit . --verify-lock
 
 # 统一 CI 门禁：安全审计 + 锁文件防篡改 + Eval 回归 -> Markdown、HTML 与 GitHub SARIF
 uv run agentsx gate . --verify-lock --strict --markdown-out agentsx-gate.md --html-out agentsx-gate.html --sarif-out agentsx-audit.sarif
 ```
 
-覆盖风险包括：不可见 Unicode Bidi/零宽字符注入（`AX-UNI-001`）、HTML 隐藏注释与越权指令（`AX-INJ-001`/`002`）、Markdown 动态图床/Webhook 外泄（`AX-EXF-003`）、Python AST 环境变量污点流向网络调用（`AX-PY-004`）、MCP 明文密钥/工具投毒（`AX-MCP-003`/`004`）以及未锁版本号的 `npx`/`uvx` MCP 依赖（`AX-MCP-005`）。
+通过数据驱动的 [clients.toml](agentsx/security/data/clients.toml)（支持在 `~/.agentsx/clients.toml` 零代码扩展）统一纳管 `mcp.json`、`mcp_config.json`、`opencode.json(c)`、`openclaw.json`、`hooks.json`、`AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 与 `rules/`，并检查 `AX-UNI-001`、`AX-INJ-*`、`AX-EXF-003`、`AX-PY-004`、`AX-MCP-001~005` 及 `AX-HOOK-001/002`。内置执行器（`agentsx chat` / `skills` / `mcp`）默认全部自动加载这些生态的技能、规则与 MCP 配置。
 
 ### 4. 内置开放标准执行器与多模型矩阵评测
 

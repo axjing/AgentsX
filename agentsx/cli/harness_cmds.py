@@ -23,7 +23,10 @@ from agentsx.security.auditor import (
     AuditSeverity,
     SecurityAuditor,
 )
-from agentsx.security.discovery import discover_installed_agent_configs
+from agentsx.security.discovery import (
+    discover_installed_agent_configs,
+    extract_mcp_servers_map,
+)
 from agentsx.security.lockfile import (
     DEFAULT_LOCKFILE_REL,
     generate_lockfile,
@@ -39,6 +42,7 @@ from agentsx.testing.cassette import (
     extract_forked_step_views,
 )
 from agentsx.testing.html_report import render_fork_diff_html, render_gate_html
+from agentsx.testing.importers import import_trajectory
 from agentsx.testing.proxy import CassetteProxyServer
 from agentsx.testing.viewer import load_view_html, serve_view_hub
 from agentsx.tools import ToolRegistry
@@ -54,6 +58,18 @@ def _resolved_is_dir(target: Path) -> bool:
         return False
 
 
+_INSPECTABLE_MCP_NAMES = frozenset(
+    {
+        "mcp.json",
+        ".mcp.json",
+        "mcp_config.json",
+        "opencode.json",
+        "opencode.jsonc",
+        "openclaw.json",
+    }
+)
+
+
 async def _inspect_mcp_files(
     mcp_files: list[Path],
     base_dir: Path,
@@ -64,18 +80,18 @@ async def _inspect_mcp_files(
     discovered_tools: dict[str, dict[str, object]] = {}
 
     for mf in mcp_files:
-        if mf.name not in ("mcp.json", ".mcp.json") or not mf.is_file():
+        if mf.name not in _INSPECTABLE_MCP_NAMES or not mf.is_file():
             continue
         try:
             rel = mf.resolve().relative_to(base_dir.resolve()).as_posix()
         except ValueError:
             rel = mf.resolve().as_posix()
         try:
-            data = json.loads(mf.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            content = mf.read_text(encoding="utf-8")
+        except OSError:
             continue
-        servers = data.get("mcpServers")
-        if not isinstance(servers, dict):
+        servers, parse_err = extract_mcp_servers_map(content, mf.name)
+        if parse_err is not None or not servers:
             continue
 
         for name, cfg in servers.items():
@@ -88,6 +104,10 @@ async def _inspect_mcp_files(
             raw_args = cfg.get("args")
             raw_env = cfg.get("env")
             raw_headers = cfg.get("headers")
+            raw_to = cfg.get("timeout", 15.0)
+            timeout_val = (
+                float(raw_to) if isinstance(raw_to, (int, float, str)) else 15.0
+            )
             server_cfg = MCPServerConfig(
                 command=command,
                 args=(
@@ -98,7 +118,7 @@ async def _inspect_mcp_files(
                     if isinstance(raw_env, dict)
                     else None
                 ),
-                timeout=float(cfg.get("timeout", 15.0)),
+                timeout=timeout_val,
                 transport=str(
                     cfg.get("transport", "")
                     or ("http" if url and not command else "stdio")
@@ -143,6 +163,7 @@ def _run_security_audit(
     target_path: Path,
     *,
     installed: bool = False,
+    clients: list[str] | None = None,
     changed_only: bool = False,
     base_ref: str = "",
     inspect_mcp: bool = False,
@@ -153,7 +174,10 @@ def _run_security_audit(
     auditor = SecurityAuditor()
     client_counts: dict[str, int] = {}
     if installed:
-        installed_targets = discover_installed_agent_configs(project_dir=Path.cwd())
+        installed_targets = discover_installed_agent_configs(
+            project_dir=Path.cwd(),
+            clients=clients,
+        )
         for item in installed_targets:
             client_counts[item.client] = client_counts.get(item.client, 0) + 1
         target_paths = [t.path for t in installed_targets]
@@ -179,9 +203,7 @@ def _run_security_audit(
     extra_findings = list(report.findings)
     mcp_tools: dict[str, dict[str, object]] | None = None
     if inspect_mcp:
-        mcp_files = [
-            fp for fp in discovered_files if fp.name in ("mcp.json", ".mcp.json")
-        ]
+        mcp_files = [fp for fp in discovered_files if fp.name in _INSPECTABLE_MCP_NAMES]
         mcp_findings, mcp_tools = asyncio.run(_inspect_mcp_files(mcp_files, scan_root))
         extra_findings.extend(mcp_findings)
 
@@ -451,7 +473,18 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
         installed: bool = typer.Option(
             False,
             "--installed",
-            help="Auto-discover installed Claude/Cursor/Codex/AgentsX configs",
+            help=(
+                "Auto-discover installed Antigravity/Pi/OpenCode/OpenClaw/"
+                "Trae/Claude/Cursor/Codex configs"
+            ),
+        ),
+        client: str = typer.Option(
+            "",
+            "--client",
+            help=(
+                "Filter --installed scan by comma-separated client IDs "
+                "(e.g. antigravity,pi)"
+            ),
         ),
         inspect_mcp: bool = typer.Option(
             False,
@@ -496,10 +529,16 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
             help="Write SARIF 2.1.0 JSON report (e.g. agentsx-audit.sarif)",
         ),
     ) -> None:
-        """Audit SKILL.md, commands, scripts, .py skills, AGENTS.md, and mcp.json."""
+        """Audit SKILL.md, rules, hooks, scripts, instruction MDs & MCP configs."""
+        client_list = (
+            [c.strip().lower() for c in client.split(",") if c.strip()]
+            if client.strip()
+            else None
+        )
         report, lock_path, client_counts = _run_security_audit(
             Path(target),
             installed=installed,
+            clients=client_list,
             changed_only=changed_only,
             base_ref=base_ref,
             inspect_mcp=inspect_mcp,
@@ -1036,30 +1075,39 @@ def register_harness_commands(app: typer.Typer, console: Console) -> None:
 
     @app.command("import-trace", rich_help_panel="Record & Replay (VCR Harness)")
     def import_trace_cmd(
-        trace_file: str = typer.Argument(..., help="Path to OTLP .otlp.json file"),
+        trace_file: str = typer.Argument(
+            ...,
+            help="Path to OTLP .otlp.json, Antigravity transcript.jsonl, or chat JSONL",
+        ),
         cassette: str = typer.Option(
             ".agentsx/cassettes/imported.json",
             "--cassette",
             "-c",
             help="Destination TrajectoryCassette JSON path",
         ),
+        fmt: str = typer.Option(
+            "auto",
+            "--format",
+            "-f",
+            help="Input format: auto, otlp, antigravity, or jsonl",
+        ),
     ) -> None:
-        """Convert an OpenTelemetry (.otlp.json) trace into a replayable cassette."""
+        """Convert OTLP traces or Antigravity/Pi/OpenAI JSONL logs to a cassette."""
         src = Path(trace_file)
         if not src.is_file():
             console.print(f"[red]Trace file not found: {trace_file}[/red]")
             raise typer.Exit(code=1)
 
-        payload = json.loads(src.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            console.print("[red]Invalid OTLP JSON root object.[/red]")
-            raise typer.Exit(code=1)
+        try:
+            loaded = import_trajectory(src, fmt=fmt)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            console.print(f"[red]Failed to import trace: {exc}[/red]")
+            raise typer.Exit(code=1) from exc
 
-        loaded = TrajectoryCassette.from_otlp(payload)
         out_path = loaded.save(Path(cassette))
         console.print(
             f"[green]Imported {len(loaded.steps)} step(s)[/green] "
-            f"(model={loaded.model_id}) -> {out_path}"
+            f"(model={loaded.model_id}, provider={loaded.provider_name}) -> {out_path}"
         )
 
     @app.command("view", rich_help_panel="Record & Replay (VCR Harness)")

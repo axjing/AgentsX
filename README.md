@@ -83,18 +83,19 @@ async def test_external_agent_boundaries(agent_proxy, agent_workspace):
 Or run the HTTP proxy standalone from the CLI:
 
 ```bash
-# Record live OpenAI / Anthropic / Responses turns once
+# Record live OpenAI / Anthropic / Gemini turns once
 uv run agentsx proxy --upstream https://api.openai.com/v1 --cassette .agentsx/cassettes/ext.json --port 8787
 
-# Replay that exact cassette offline ($0, JSON or SSE) for local development or CI
+# Replay that exact cassette offline ($0, JSON or SSE across OpenAI/Responses/Anthropic/Gemini)
 uv run agentsx proxy --replay --cassette .agentsx/cassettes/ext.json --port 8787
 ```
 
-### 2. Time-Travel Forking (`--fork-at K`), Trace Import, & Offline HTML Viewer
+### 2. Time-Travel Forking (`--fork-at K`), Universal Trace Import, & Offline HTML Viewer
 
 ```bash
-# Import OpenTelemetry (.otlp.json) traces into replayable cassettes
+# Auto-detect and import OTLP (.otlp.json), Antigravity transcript.jsonl, or Pi/chat JSONL
 uv run agentsx import-trace .agentsx/traces/sess.otlp.json --cassette .agentsx/cassettes/sess.json
+uv run agentsx import-trace ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl --cassette .agentsx/cassettes/agy.json
 
 # Replay offline with stubbed side-effect tools, or branch at Step 3 onto another model
 uv run agentsx replay .agentsx/cassettes/fix_app.json --stub-tools --diff --html-out fork-diff.html
@@ -107,16 +108,18 @@ uv run agentsx view .agentsx/cassettes/fix_app.json --open
 ### 3. Supply-Chain Security Audit & PR CI Gate (`audit` + `gate` + SARIF)
 
 ```bash
-# Audit local repo or installed Claude/Cursor/Codex/AgentsX configs (100% air-gapped)
+# Audit local repo or auto-discover 14 installed ecosystems (Antigravity, Pi, OpenCode,
+# OpenClaw, Trae, WorkBuddy/CodeBuddy, Doubao, MarsCode, Claude, Cursor, Windsurf, Codex)
 uv run agentsx audit . --strict --sarif-out agentsx-audit.sarif
 uv run agentsx audit --installed --strict
+uv run agentsx audit --installed --client antigravity,pi,opencode --strict
 uv run agentsx audit . --lock && uv run agentsx audit . --verify-lock
 
 # Unified CI gate: Audit + Lockfile + Eval regression -> Markdown, HTML & GitHub SARIF
 uv run agentsx gate . --verify-lock --strict --markdown-out agentsx-gate.md --html-out agentsx-gate.html --sarif-out agentsx-audit.sarif
 ```
 
-Detects hidden Unicode Bidi/ZWSP attacks (`AX-UNI-001`), HTML comment & prompt overrides (`AX-INJ-001`/`002`), Markdown image beacon / webhook exfiltration (`AX-EXF-003`), AST Python taint-to-network flows (`AX-PY-004`), hardcoded MCP secrets (`AX-MCP-003`), live MCP tool poisoning (`AX-MCP-004`), and unpinned ephemeral `npx`/`uvx` MCP servers (`AX-MCP-005`).
+Detects hidden Unicode Bidi/ZWSP attacks (`AX-UNI-001`), HTML comment & prompt overrides (`AX-INJ-001`/`002`), Markdown image beacon / webhook exfiltration (`AX-EXF-003`), AST Python taint-to-network flows (`AX-PY-004`), hardcoded MCP secrets (`AX-MCP-003`), live MCP tool poisoning (`AX-MCP-004`), unpinned ephemeral `npx`/`uvx` MCP servers (`AX-MCP-005`), and unsafe `hooks.json` shell commands (`AX-HOOK-001`/`002`) across `mcp.json`, `mcp_config.json`, `opencode.json(c)`, `openclaw.json`, `hooks.json`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and `rules/`. Users can extend client paths declaratively in `~/.agentsx/clients.toml`.
 
 ### 4. Built-in Open-Standards Runner & Multi-Model Eval
 
